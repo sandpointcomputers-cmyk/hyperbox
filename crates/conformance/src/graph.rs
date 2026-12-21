@@ -213,6 +213,9 @@ pub struct GraphState {
     /// Extra entries appended to the next `$deltatoken` round (then cleared), e.g. to simulate a
     /// mid-slice deletion arriving on a later `$skiptoken` page.
     pub next_delta_extra: Vec<Value>,
+    /// After this many more delta reads, pad the next `@odata.deltaLink` token with `pad` bytes
+    /// (then clear), to test multi-slice cursor link limits and abandoned-round recovery.
+    pub delta_link_pad: Option<(usize, usize)>,
     /// The calendars `/me/calendars` flags `isDefaultCalendar`; `None`: the default one. A
     /// shared calendar can carry the flag too, or the flag can be missing.
     pub default_flags: Option<Vec<String>>,
@@ -980,7 +983,14 @@ fn delta(
     let mut answer = json!({ "value": page });
     state.next += 1;
     if rest.is_empty() {
-        let token = format!("d{}", state.next);
+        let mut token = format!("d{}", state.next);
+        if let Some((skip, pad)) = state.delta_link_pad.take() {
+            if skip == 0 {
+                token.push_str(&"a".repeat(pad));
+            } else {
+                state.delta_link_pad = Some((skip - 1, pad));
+            }
+        }
         state.deltas.insert(
             token.clone(),
             DeltaLink {

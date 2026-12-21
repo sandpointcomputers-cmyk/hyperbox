@@ -1056,6 +1056,15 @@ async fn failed_master_fetch_in_later_slice_does_not_pollute_memo_on_retry() {
         json!({ "type": "numbered", "numberOfOccurrences": 5 }),
     );
     f.fake.put_series(MAIN, late, horizon());
+    let early_ms = from
+        .checked_add(10.days())
+        .unwrap()
+        .to_datetime(Time::new(11, 0, 0, 0).unwrap())
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
+    f.put("early-single", "Early Single", early_ms);
     let late_ms = late_start
         .to_datetime(Time::new(16, 0, 0, 0).unwrap())
         .to_zoned(TimeZone::UTC)
@@ -1078,8 +1087,9 @@ async fn failed_master_fetch_in_later_slice_does_not_pollute_memo_on_retry() {
         .find(|id| id.starts_with("late-series-"))
         .cloned()
         .unwrap();
-    // Touch `late-single` and `late-series` (both in a later slice), and fail the master GET
-    // with 503 after earlier slices have already staged a checkpoint continuation.
+    // Edit an early-slice event so Slice 1 is non-empty and stages a checkpoint continuation, then
+    // touch `late-single` and `late-series` (in a later slice) and fail the master GET with 503.
+    f.put("early-single", "Early Single (edited)", early_ms);
     f.put("late-single", "Late Single (edited)", late_ms);
     f.fake.make_exception(&late_occ, |e| {
         e.insert("subject".into(), "Late weekly (moved)".into());
@@ -1109,5 +1119,267 @@ async fn failed_master_fetch_in_later_slice_does_not_pollute_memo_on_retry() {
         "deleted single event must not survive after 503 retry"
     );
     same(&shown, &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// R2-1: a process restart mid-delta after Slice A checkpointed a `graph4` `Step::Delta`
+/// continuation (staging `@removed` for a recurring occurrence) loses in-memory `Memo` conflict
+/// sets. On restart, `Slices::Multi Step::Delta` with `delta_slice.is_none()` returns
+/// `CursorExpired` so the engine drops the partial staged tombstone and runs a clean snapshot.
+#[tokio::test]
+async fn mid_delta_restart_in_multi_slice_expires_cursor_and_keeps_reverted_occurrence() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    // Split into exactly 2 slices (Slice A and Slice B) so Slice B is the final slice and has
+    // no later slice emitting `@removed` to mask a missing restart guard.
+    f.fake.state().find_count_limit = Some(700);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+
+    // Move a Slice B occurrence into Slice A as an exception and sync.
+    let early_sample = f.fake.event(&ids[20]).unwrap();
+    let slice_b_id = ids[ids.len() - 120].clone();
+    let slice_b_orig = f.fake.event(&slice_b_id).unwrap();
+    f.fake.make_exception(&slice_b_id, |e| {
+        e.insert("start".into(), early_sample["start"].clone());
+        e.insert("end".into(), early_sample["end"].clone());
+    });
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Revert back to a plain Occurrence in Slice B: Slice A emits `@removed`, Slice B emits only
+    // a live plain Occurrence (no `@removed`). Cut right after Slice A stages its `Step::Delta`
+    // checkpoint, then restart the process (wiping `Memo`).
+    f.fake.edit(&slice_b_id, |e| {
+        e.insert("type".into(), "occurrence".into());
+        e.insert("start".into(), slice_b_orig["start"].clone());
+        e.insert("end".into(), slice_b_orig["end"].clone());
+    });
+    let cut = f.cut_after(1);
+    run.engine().sync_calendar(run.account);
+    tokio::time::timeout(std::time::Duration::from_secs(10), cut.notified())
+        .await
+        .expect("cut read did not arrive");
+    run.stop().await;
+
+    let cp = run
+        .store()
+        .calendar_checkpoint(run.account)
+        .unwrap()
+        .expect("mid-delta cut must checkpoint graph4 delta continuation");
+    let cont = cp
+        .continuation
+        .as_ref()
+        .expect("delta continuation saved after Slice A");
+    assert!(
+        cont.0.starts_with("graph4 ") && cont.0.contains("\"step\":\"delta\""),
+        "{}",
+        cont.0
+    );
+
+    // Reopen fresh Graph/engine (empty Memo): must expire cursor and run a clean snapshot instead
+    // of committing Slice A's staged tombstone.
+    let reads = f.reads().len();
+    run.open().await;
+    run.refreshed().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "mid-delta restart must expire cursor and run a fresh snapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    same(&week(&run), &graphs_instances(&f));
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// R2-2: moving an occurrence across a slice boundary as a live `Exception` under a replacement
+/// Graph id while `@removed` arrives for the old Graph id in the other slice preserves the live
+/// exception in both arrival orders (Slice A live new_id + Slice B `@removed` old_id, and reverse).
+#[tokio::test]
+async fn cross_slice_replaced_id_live_exception_stays_visible() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+
+    // Order 1 (R2-2 blocker): Slice B occurrence promoted to live Exception in Slice A under a
+    // replacement Graph id while old id is deleted in Slice B.
+    let early_sample = f.fake.event(&ids[25]).unwrap();
+    let slice_b_id = ids[405].clone();
+    let mut moved_early = f.fake.event(&slice_b_id).unwrap();
+    moved_early["id"] = format!("{slice_b_id}-moved-a").into();
+    moved_early["type"] = "exception".into();
+    moved_early["subject"] = "Daily standup (moved early)".into();
+    moved_early["start"] = early_sample["start"].clone();
+    moved_early["end"] = early_sample["end"].clone();
+    f.fake.put(MAIN, moved_early);
+    f.fake.delete(&slice_b_id);
+
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "Slice A live exception + Slice B @removed(old_id) must expire cursor: {:?}",
+        &f.reads()[reads..]
+    );
+    let shown = week(&run);
+    assert!(
+        shown
+            .iter()
+            .any(|(t, _, _)| t == "Daily standup (moved early)"),
+        "live exception in Slice A must not be tombstoned by Slice B @removed"
+    );
+    same(&shown, &graphs_instances(&f));
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Order 2 (reverse): Slice A occurrence promoted to live Exception in Slice B under a
+    // replacement Graph id while old id is deleted in Slice A.
+    let late_sample = f.fake.event(&ids[420]).unwrap();
+    let slice_a_id = ids[35].clone();
+    let mut moved_late = f.fake.event(&slice_a_id).unwrap();
+    moved_late["id"] = format!("{slice_a_id}-moved-b").into();
+    moved_late["type"] = "exception".into();
+    moved_late["subject"] = "Daily standup (moved late)".into();
+    moved_late["start"] = late_sample["start"].clone();
+    moved_late["end"] = late_sample["end"].clone();
+    f.fake.put(MAIN, moved_late);
+    f.fake.delete(&slice_a_id);
+
+    run.refresh().await;
+    let shown = week(&run);
+    assert!(
+        shown
+            .iter()
+            .any(|(t, _, _)| t == "Daily standup (moved late)"),
+        "live exception in Slice B must supersede Slice A @removed"
+    );
+    same(&shown, &graphs_instances(&f));
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// R2-4 + R2-5: if Slice 2 of a multi-slice delta returns a `deltaLink` over `MAX_LINK_BYTES`
+/// after Slice 1 already popped an occurrence from `Memo::members`, emit validation rejects the
+/// page cleanly without corrupting Slice 2's `Memo`, the engine drops the staged delta and keeps
+/// the old published cursor, and the next refresh invalidates `complete` so replaying Slice 1's
+/// `@removed` triggers a fresh snapshot instead of silently dropping the cancellation.
+#[tokio::test]
+async fn oversized_multi_slice_delta_link_rejects_and_abandoned_round_replays_cleanly() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    let before = week(&run).len();
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+    let day = |id: &str| {
+        let d = &id[id.len() - 8..];
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    };
+
+    // Cancel an occurrence in Slice 1, and pad Slice 2's deltaLink past MAX_LINK_BYTES so Slice 2
+    // fails with Rejected (`find_count_limit`) after Slice 1 popped from `memo.members`.
+    f.fake.cancel_occurrence("daily", &day(&ids[20]));
+    f.fake.state().delta_link_pad = Some((1, 17 * 1024));
+    run.refresh_to_end().await;
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_none(),
+        "Rejected on oversized link must release checkpoint"
+    );
+    assert_eq!(
+        week(&run).len(),
+        before,
+        "abandoned delta must not publish Slice 1's staged cancellation yet"
+    );
+
+    // Next refresh replays from the old published cursor: because `clear_round` invalidated
+    // `complete`, Slice 1's replayed `@removed` triggers a snapshot and removes the occurrence.
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "replaying abandoned round after member removal must resnapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    assert_eq!(week(&run).len(), before - 1);
+    same(&week(&run), &graphs_instances(&f));
     run.stop().await;
 }

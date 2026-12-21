@@ -155,12 +155,17 @@ impl DateTimeTimeZone {
 /// The narrowest time slice a `calendarView/delta` window splits into when Exchange Online
 /// answers `ErrorExceededFindCountLimit` (1 hour).
 pub(crate) const MIN_SLICE_SECS: i64 = 3_600;
+/// Maximum total slices allowed when pre-splitting larger queued slices alongside a failing slice
+/// on `ErrorExceededFindCountLimit`. Keeps uniform calendars at `log2(N)` 500s without exploding
+/// slice count on localized spikes.
+pub(crate) const PRESPLIT_SLICES: usize = 16;
 /// Most slices one cursor may carry, so a stored cursor cannot ask for unbounded work.
 pub(crate) const MAX_SLICES: usize = 256;
-/// Largest encoded cursor string accepted or emitted (checked before JSON deserialization).
+/// Largest encoded multi-slice cursor string accepted or emitted (checked before JSON
+/// deserialization).
 pub(crate) const MAX_CURSOR_BYTES: usize = 256 * 1024;
-/// Largest single Graph URL accepted inside a stored cursor.
-pub(crate) const MAX_LINK_BYTES: usize = 4 * 1024;
+/// Largest single Graph URL accepted or emitted inside a multi-slice cursor.
+pub(crate) const MAX_LINK_BYTES: usize = 16 * 1024;
 
 /// A UTC time range: an event's, or the sync window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +175,11 @@ pub struct Span {
 }
 
 impl Span {
+    /// Duration in whole milliseconds (`end - start`).
+    pub(crate) fn duration_ms(self) -> i64 {
+        self.end.as_millisecond() - self.start.as_millisecond()
+    }
+
     /// The two ranges share time. An event of no length at the start of the range counts.
     pub fn overlaps(&self, other: &Span) -> bool {
         self.start < other.end && (other.start < self.end || other.start == self.start)
@@ -246,6 +256,35 @@ impl Span {
         };
         start == self.start && end == self.end
     }
+}
+
+/// Halves queued slices in `rest` whose duration is strictly larger than `target_ms`, while
+/// keeping `done_len + 2 + rest.len() <= PRESPLIT_SLICES` (and `<= MAX_SLICES`). Preserves exact
+/// contiguous ordering of `rest`.
+pub(crate) fn presplit_rest(
+    done_len: usize,
+    target_ms: i64,
+    rest: &mut std::collections::VecDeque<Span>,
+) {
+    let limit = PRESPLIT_SLICES.min(MAX_SLICES);
+    let mut total = done_len + 2 + rest.len();
+    if total >= limit {
+        return;
+    }
+    let mut out = std::collections::VecDeque::with_capacity(rest.len().min(limit));
+    while let Some(span) = rest.pop_front() {
+        if total < limit
+            && span.duration_ms() > target_ms
+            && let Some((a, b)) = span.split()
+        {
+            out.push_back(a);
+            out.push_back(b);
+            total += 1;
+        } else {
+            out.push_back(span);
+        }
+    }
+    *rest = out;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,5 +585,50 @@ mod tests {
         assert!(
             right.end.as_millisecond() - right.start.as_millisecond() >= MIN_SLICE_SECS * 1_000
         );
+    }
+
+    #[test]
+    fn presplit_rest_halves_larger_queued_slices_up_to_cap_without_exploding_spikes() {
+        let whole = Span {
+            start: "2026-01-01T00:00:00Z".parse().unwrap(),
+            end: "2029-01-01T00:00:00Z".parse().unwrap(),
+        };
+        let (h1, h2) = whole.split().unwrap();
+        let (q1, q2) = h1.split().unwrap();
+        let mut rest = std::collections::VecDeque::from([h2]);
+        presplit_rest(0, q1.duration_ms().max(q2.duration_ms()), &mut rest);
+        rest.push_front(q2);
+        assert_eq!(rest.len(), 3, "h2 splits into two quarters alongside q2");
+        assert_eq!(q1.end, rest[0].start);
+        assert!(rest.windows_contiguous(q1.end, whole.end));
+
+        // Once total slices reach PRESPLIT_SLICES, further localized splits leave `rest` untouched.
+        let mut current = q1;
+        while 1 + rest.len() < PRESPLIT_SLICES {
+            let (l, r) = current.split().unwrap();
+            presplit_rest(0, l.duration_ms().max(r.duration_ms()), &mut rest);
+            rest.push_front(r);
+            current = l;
+        }
+        assert_eq!(1 + rest.len(), PRESPLIT_SLICES);
+        let rest_before = rest.clone();
+        let (l, r) = current.split().unwrap();
+        presplit_rest(0, l.duration_ms().max(r.duration_ms()), &mut rest);
+        assert_eq!(rest, rest_before, "cap prevents localized spike explosion");
+        rest.push_front(r);
+        assert_eq!(1 + rest.len(), PRESPLIT_SLICES + 1);
+    }
+
+    trait ContiguousCheck {
+        fn windows_contiguous(&self, start: Timestamp, end: Timestamp) -> bool;
+    }
+    impl ContiguousCheck for std::collections::VecDeque<Span> {
+        fn windows_contiguous(&self, start: Timestamp, end: Timestamp) -> bool {
+            let v: Vec<Span> = self.iter().copied().collect();
+            !v.is_empty()
+                && v[0].start == start
+                && v[v.len() - 1].end == end
+                && v.windows(2).all(|p| p[0].end == p[1].start)
+        }
     }
 }

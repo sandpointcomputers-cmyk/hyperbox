@@ -35,7 +35,7 @@ use serde_json::Value;
 use crate::Graph;
 use crate::api::{self, PAGE_SIZE, Request};
 use crate::error::{self, Asked, Result};
-use crate::event::{Event, MAX_CURSOR_BYTES, MAX_LINK_BYTES, MAX_SLICES, Span};
+use crate::event::{Event, MAX_CURSOR_BYTES, MAX_LINK_BYTES, MAX_SLICES, Span, presplit_rest};
 use hyperbox_core::contract;
 
 /// Pages of one run before Graph is called broken.
@@ -89,10 +89,10 @@ impl Cursor {
     /// The window and the delta link(s). `None` for a cursor this crate did not make, or whose
     /// link left Graph's root (a stored value is not trusted with the token).
     fn read(&self) -> Option<(Span, Vec<(Span, Url)>)> {
-        if self.0.len() > MAX_CURSOR_BYTES {
-            return None;
-        }
         if let Some(json) = self.0.strip_prefix(&format!("{MULTI_CURSOR_TAG} ")) {
+            if self.0.len() > MAX_CURSOR_BYTES {
+                return None;
+            }
             let stored: StoredCursor = serde_json::from_str(json).ok()?;
             let start: Timestamp = stored.window.0.parse().ok()?;
             let end: Timestamp = stored.window.1.parse().ok()?;
@@ -133,18 +133,8 @@ impl Cursor {
         }
         let start: Timestamp = parts.next()?.parse().ok()?;
         let end: Timestamp = parts.next()?.parse().ok()?;
-        if start >= end {
-            return None;
-        }
-        let link_str = parts.next()?;
-        if link_str.len() > MAX_LINK_BYTES {
-            return None;
-        }
-        let link = api::delta_link(link_str)?;
+        let link = api::delta_link(parts.next()?)?;
         let window = Span { start, end };
-        if !window.matches_url(&link) {
-            return None;
-        }
         parts
             .next()
             .is_none()
@@ -354,6 +344,8 @@ impl Run<'_> {
                     if self.done_deltas.len() + 2 + self.pending_windows.len() <= MAX_SLICES
                         && let Some((left, right)) = slice.split()
                     {
+                        let target_ms = left.duration_ms().max(right.duration_ms());
+                        presplit_rest(self.done_deltas.len(), target_ms, &mut self.pending_windows);
                         self.pending_windows.push_front(right);
                         slice = left;
                         url = self.graph.calendar_delta_url(&self.calendar, left);
@@ -376,6 +368,16 @@ impl Run<'_> {
             }
             (None, Some(delta)) => {
                 let url = api::delta_link(delta).ok_or_else(error::foreign_link)?;
+                let multi = !self.done_deltas.is_empty()
+                    || !self.pending_windows.is_empty()
+                    || !self.pending_deltas.is_empty();
+                if multi
+                    && (url.as_str().len() > MAX_LINK_BYTES
+                        || !slice.matches_url(&url)
+                        || self.done_deltas.iter().any(|(_, seen)| seen == &url))
+                {
+                    return Err(error::find_count_limit());
+                }
                 self.done_deltas.push((slice, url));
                 let next_slice = match self.coverage {
                     Coverage::Window => self
@@ -388,7 +390,7 @@ impl Run<'_> {
                     (Some(next_slice), None)
                 } else {
                     let cursor = Cursor::from_slices(&self.window, &self.done_deltas);
-                    if cursor.0.len() > MAX_CURSOR_BYTES {
+                    if self.done_deltas.len() > 1 && cursor.read().is_none() {
                         return Err(error::find_count_limit());
                     }
                     (None, Some(cursor))
@@ -496,7 +498,7 @@ mod tests {
         let multi = Cursor::from_slices(&whole, &[(left, link.clone()), (right, link2.clone())]);
         assert_eq!(
             multi.read(),
-            Some((whole, vec![(left, link.clone()), (right, link2)]))
+            Some((whole, vec![(left, link.clone()), (right, link2.clone())]))
         );
         let foreign = Cursor(multi.0.replace("graph.microsoft.com", "graph.example.com"));
         assert_eq!(foreign.read(), None);
@@ -520,7 +522,42 @@ mod tests {
             Cursor::from_slices(&whole, &[(left, bad_bounds), (right, bad_right)]).read(),
             None
         );
-        let oversized = Cursor(format!("graph2 {}", "a".repeat(MAX_CURSOR_BYTES)));
-        assert_eq!(oversized.read(), None);
+        // Single-window `graph1` decode stays unchanged (accepts links over MAX_LINK_BYTES).
+        let long_prefix = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=";
+        let long_link =
+            Url::parse(&format!("{long_prefix}{}", "x".repeat(MAX_LINK_BYTES + 10))).unwrap();
+        let long_single = Cursor::from_slices(&whole, &[(whole, long_link.clone())]);
+        assert_eq!(long_single.read(), Some((whole, vec![(whole, long_link)])));
+
+        // Valid JSON cursor padded with whitespace passes at MAX_CURSOR_BYTES and fails at +1.
+        let base_json = multi.0.strip_prefix("graph2 ").unwrap();
+        let pad_exact = MAX_CURSOR_BYTES - multi.0.len();
+        let at_limit = Cursor(format!("graph2 {}{base_json}", " ".repeat(pad_exact)));
+        assert_eq!(at_limit.0.len(), MAX_CURSOR_BYTES);
+        assert!(at_limit.read().is_some());
+        let over_limit = Cursor(format!("graph2 {}{base_json}", " ".repeat(pad_exact + 1)));
+        assert_eq!(over_limit.0.len(), MAX_CURSOR_BYTES + 1);
+        assert_eq!(over_limit.read(), None);
+
+        // Multi-slice link passes at MAX_LINK_BYTES and fails at +1.
+        let exact_link = Url::parse(&format!(
+            "{long_prefix}{}",
+            "y".repeat(MAX_LINK_BYTES - long_prefix.len())
+        ))
+        .unwrap();
+        assert_eq!(exact_link.as_str().len(), MAX_LINK_BYTES);
+        let at_link_limit =
+            Cursor::from_slices(&whole, &[(left, exact_link), (right, link2.clone())]);
+        assert!(at_link_limit.read().is_some());
+        let over_link = Url::parse(&format!(
+            "{long_prefix}{}",
+            "y".repeat(MAX_LINK_BYTES - long_prefix.len() + 1)
+        ))
+        .unwrap();
+        assert_eq!(over_link.as_str().len(), MAX_LINK_BYTES + 1);
+        assert_eq!(
+            Cursor::from_slices(&whole, &[(left, over_link), (right, link2)]).read(),
+            None
+        );
     }
 }

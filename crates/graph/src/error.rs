@@ -42,10 +42,10 @@ const BUSY_WAIT: u64 = 30;
 
 /// The `ResponseHook`: the seconds to wait after a "too much, slow down" answer. A 429 is
 /// also Graph's answer to a fifth request in flight (`MailboxConcurrency`).
-pub(crate) fn busy(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Option<u64> {
+pub(crate) fn busy(status: StatusCode, headers: &HeaderMap, _body: &[u8]) -> Option<u64> {
     match status {
         StatusCode::TOO_MANY_REQUESTS => retry_after(headers).or(Some(BUSY_WAIT)),
-        s if s.is_server_error() && !is_find_count_limit(s, body) => retry_after(headers),
+        s if s.is_server_error() => retry_after(headers),
         _ => None,
     }
 }
@@ -445,25 +445,6 @@ mod tests {
             &body("ErrorExceededFindCountLimit")
         ));
         assert!(!is_find_count_limit(StatusCode::INTERNAL_SERVER_ERROR, b""));
-
-        let mut headers = HeaderMap::new();
-        headers.insert("retry-after", "60".parse().unwrap());
-        assert_eq!(
-            busy(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &headers,
-                &body("ErrorExceededFindCountLimit")
-            ),
-            None
-        );
-        assert_eq!(
-            busy(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &headers,
-                &body("ErrorInternalServerError")
-            ),
-            Some(60)
-        );
         assert!(matches!(find_count_limit(), Error::Rejected(_)));
         assert!(matches!(find_count_expired(), Error::CursorExpired(_)));
     }

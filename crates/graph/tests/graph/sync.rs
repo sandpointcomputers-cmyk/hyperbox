@@ -769,3 +769,173 @@ async fn find_count_limit_on_delta_or_skiptoken_returns_cursor_expired() {
     assert_eq!(store.events.len(), 5);
     assert!(store.cursor.is_some());
 }
+
+/// R2-4: emitting a multi-slice `graph2` cursor enforces `MAX_LINK_BYTES` symmetrically with
+/// `Cursor::read`, while single-window `graph1` cursors keep `origin/main` behavior unchanged.
+#[tokio::test]
+async fn multi_slice_oversized_delta_link_is_rejected_while_single_window_keeps_graph1() {
+    let fake = FakeGraph::start().await;
+    fake.put(
+        MAIN,
+        single("e0", "Early", "2026-02-10T09:00:00", "2026-02-10T10:00:00"),
+    );
+    fake.put(
+        MAIN,
+        single("e1", "Late", "2028-02-10T09:00:00", "2028-02-10T10:00:00"),
+    );
+    let graph = client(&fake);
+
+    // Single-window `graph1` accepts an oversized link (unchanged from origin/main).
+    fake.state().delta_link_pad = Some((0, 17 * 1024));
+    let mut single_store = Store::default();
+    let coverage = sync(&graph, &mut single_store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Window);
+    assert!(
+        single_store
+            .cursor
+            .as_ref()
+            .unwrap()
+            .0
+            .starts_with("graph1 ")
+    );
+    // And the saved `graph1` cursor still decodes on the next delta sync.
+    let coverage = sync(&graph, &mut single_store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Delta);
+
+    // Multi-slice `graph2` rejects emitting a slice link over MAX_LINK_BYTES with Rejected.
+    fake.state().find_count_limit = Some(1);
+    fake.state().delta_link_pad = Some((1, 17 * 1024));
+    let mut split_store = Store::default();
+    let err = sync(&graph, &mut split_store, window()).await.unwrap_err();
+    assert!(matches!(err, Error::Rejected(_)), "{err:?}");
+    assert!(split_store.cursor.is_none());
+}
+
+/// Speedups 1 & 2:
+/// - Uniform pre-splitting cuts wasted `ErrorExceededFindCountLimit` 500s from `N - 1` to
+///   `log2(N)` in both `Graph::changes` (`sync.rs`) and `CalendarSource::changes` (`source.rs`).
+/// - Coalescing empty finished slices in multi-slice `Delta` returns one `CalendarPage` (`more =
+///   false`) for an entire idle K-slice calendar instead of K intermediate checkpoint pages.
+/// - Reusing proven slice spans in `Memo::last_slices` on an in-process `CursorExpired`
+///   re-snapshot (`cursor = None` for the same window) avoids repeating 500s.
+#[tokio::test]
+async fn uniform_presplit_idle_delta_coalescing_and_last_slices_reuse() {
+    use hyperbox_core::contract::calendar::{CalendarRange, CalendarSource};
+
+    let fake = FakeGraph::start().await;
+    let whole = window();
+    let total_ms = whole.end.as_millisecond() - whole.start.as_millisecond();
+    let count = 80_usize;
+    let step = total_ms / (count as i64 + 1);
+    for n in 0..count {
+        let start =
+            jiff::Timestamp::from_millisecond(whole.start.as_millisecond() + (n as i64 + 1) * step)
+                .unwrap();
+        let end = jiff::Timestamp::from_millisecond(start.as_millisecond() + 1_800_000).unwrap();
+        fake.put(
+            MAIN,
+            single(
+                &format!("u{n:02}"),
+                &format!("Uniform {n:02}"),
+                &start.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+                &end.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+            ),
+        );
+    }
+    // 80 uniform events with limit 12 require 8 slices (10 events each): log2(8) = 3 wasted 500s
+    // + 8 successful slice reads = 11 total `/delta` requests (vs 15 without pre-splitting).
+    fake.state().find_count_limit = Some(12);
+
+    // 1. `Graph::changes` (`sync.rs`) pre-splitting.
+    let graph_sync = client(&fake);
+    let mut store = Store::default();
+    let coverage = sync(&graph_sync, &mut store, whole).await.unwrap();
+    assert_eq!(coverage, Coverage::Window);
+    assert_eq!(store.events.len(), count);
+    let sync_deltas = fake
+        .take_seen()
+        .iter()
+        .filter(|s| s.path.ends_with("/delta"))
+        .count();
+    assert_eq!(
+        sync_deltas, 11,
+        "8-slice uniform calendar should take log2(8) + 8 = 11 delta calls, got {sync_deltas}"
+    );
+
+    // 2. `CalendarSource::changes` (`source.rs`) pre-splitting + idle delta coalescing + reuse.
+    let graph = client(&fake);
+    let calendars = CalendarSource::calendars(&graph).await.unwrap();
+    let cal_id = calendars[0].remote_id.clone();
+    let range = CalendarRange {
+        start_ms: whole.start.as_millisecond(),
+        end_ms: whole.end.as_millisecond(),
+        start_date: "2025-11-18".into(),
+        end_date: "2028-11-18".into(),
+    };
+    fake.take_seen();
+
+    let mut cursor = None;
+    let mut items = 0;
+    loop {
+        let page = CalendarSource::changes(&graph, &cal_id, &range, cursor.as_ref())
+            .await
+            .unwrap();
+        items += page.items.len();
+        cursor = Some(page.cursor);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(items, count);
+    assert!(cursor.as_ref().unwrap().0.starts_with("graph4 "));
+    let source_deltas = fake
+        .take_seen()
+        .iter()
+        .filter(|s| s.path.ends_with("/delta"))
+        .count();
+    assert_eq!(
+        source_deltas, 11,
+        "8-slice CalendarSource snapshot should take log2(8) + 8 = 11 delta calls, got {source_deltas}"
+    );
+
+    // Idle multi-slice delta: all 8 empty slices coalesce into ONE CalendarPage (`more = false`).
+    let idle = CalendarSource::changes(&graph, &cal_id, &range, cursor.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        !idle.more,
+        "idle 8-slice delta must coalesce into a single final CalendarPage"
+    );
+    assert!(idle.items.is_empty() && idle.removed.is_empty() && idle.skipped == 0);
+    assert!(idle.cursor.0.starts_with("graph4 "));
+    let idle_deltas = fake
+        .take_seen()
+        .iter()
+        .filter(|s| s.path.ends_with("/delta"))
+        .count();
+    assert_eq!(idle_deltas, 8, "idle delta still polls all 8 slices");
+
+    // In-process re-snapshot (`cursor = None` for same window) reuses `Memo::last_slices`: 0 500s.
+    let mut resnap_cursor = None;
+    let mut resnap_items = 0;
+    loop {
+        let page = CalendarSource::changes(&graph, &cal_id, &range, resnap_cursor.as_ref())
+            .await
+            .unwrap();
+        resnap_items += page.items.len();
+        resnap_cursor = Some(page.cursor);
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(resnap_items, count);
+    let resnap_deltas = fake
+        .take_seen()
+        .iter()
+        .filter(|s| s.path.ends_with("/delta"))
+        .count();
+    assert_eq!(
+        resnap_deltas, 8,
+        "in-process re-snapshot reuses proven 8 slices with 0 wasted 500s, got {resnap_deltas}"
+    );
+}
