@@ -1511,3 +1511,121 @@ async fn cross_round_replaced_id_move_from_slice_a_to_slice_b_preserves_live_exc
     same(&shown, &graphs_instances(&f));
     run.stop().await;
 }
+
+/// Mirror cross-round order: a Slice B exception whose original `RECURRENCE-ID` belongs in Slice A
+/// reverts to its plain `Occurrence` in Slice A between `dA1` and `dB1` (while Slice B pauses on a
+/// transient 503 in the same process). Slice B emits `@removed` in Round 1 and finishes; Round 2's
+/// Slice A delivers the live plain `Occurrence`. Persistent `Memo::removed_member_keys` must
+/// expire the cursor and run a clean snapshot instead of leaving the occurrence permanently
+/// tombstoned, while a later valid cancellation still removes it.
+#[tokio::test]
+async fn cross_round_reverted_slice_b_exception_to_slice_a_plain_occurrence_stays_visible() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    let early_ms = from
+        .checked_add(10.days())
+        .unwrap()
+        .to_datetime(Time::new(11, 0, 0, 0).unwrap())
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
+    f.put("early-touch", "Early Touch", early_ms);
+    // Split into 2 slices (Slice A and Slice B).
+    f.fake.state().find_count_limit = Some(700);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+    let day = |id: &str| {
+        let d = &id[id.len() - 8..];
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    };
+
+    // Move a Slice A occurrence into Slice B as an exception and sync cleanly.
+    let slice_a_id = ids[25].clone();
+    let slice_a_orig = f.fake.event(&slice_a_id).unwrap();
+    let late_sample = f.fake.event(&ids[ids.len() - 120]).unwrap();
+    f.fake.make_exception(&slice_a_id, |e| {
+        e.insert("subject".into(), "Daily standup (moved to B)".into());
+        e.insert("start".into(), late_sample["start"].clone());
+        e.insert("end".into(), late_sample["end"].clone());
+    });
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Round 1, part 1: Slice A sees an edit (staging `Step::Delta` with `dA1`), then Slice B fails
+    // transiently with 503 in the same process.
+    f.put("early-touch", "Early Touch (r1)", early_ms);
+    f.fake.state().fail = Some((1, 1));
+    let state = run.refresh_to_end().await;
+    assert!(
+        matches!(state, AccountState::Offline(Error::Server { .. })),
+        "{state:?}"
+    );
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_some(),
+        "transient 503 on Slice B keeps staged continuation at dA1"
+    );
+
+    // Between `dA1` and `dB1`: revert the Slice B exception back to its plain `Occurrence` in
+    // Slice A (keeping its unchanged Graph id).
+    f.fake.edit(&slice_a_id, |e| {
+        e.insert("type".into(), "occurrence".into());
+        e.insert("subject".into(), slice_a_orig["subject"].clone());
+        e.insert("start".into(), slice_a_orig["start"].clone());
+        e.insert("end".into(), slice_a_orig["end"].clone());
+    });
+
+    // Round 1, part 2 (retry): Slice B delivers `@removed(slice_a_id)`, writes the tombstone,
+    // finishes Round 1 (`clear_round()`), and publishes `(dA1, dB1)`.
+    run.refresh().await;
+
+    // Round 2: Slice A (`dA1 -> dA2`) delivers the live plain `Occurrence`. Persistent
+    // `Memo::removed_member_keys` must expire the cursor and resnapshot to clear the tombstone.
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "cross-round live plain occurrence after Slice B @removed must resnapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    same(&week(&run), &graphs_instances(&f));
+
+    // Idle Round 3 keeps full parity.
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // A later valid cancellation of the restored occurrence still removes it cleanly.
+    let before = week(&run).len();
+    f.fake.cancel_occurrence("daily", &day(&slice_a_id));
+    run.refresh().await;
+    assert_eq!(week(&run).len(), before - 1);
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}

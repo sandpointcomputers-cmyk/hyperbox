@@ -625,34 +625,40 @@ async fn same_slice_later_page_removal_wins_in_multi_slice_delta() {
 }
 
 /// When empty finished slices `1..k` are coalesced inside `Graph::read` and slice `k+1` fails
-/// transiently (`503`) or grows past `ErrorExceededFindCountLimit`, no partial checkpoint is left
-/// behind and the next refresh replays cleanly from the published cursor with zero event loss.
+/// transiently (`503`) or hits `ErrorExceededFindCountLimit`, no partial checkpoint is left
+/// behind: a transient error retries from the unchanged published cursor, while `CursorExpired`
+/// starts a fresh snapshot cleanly with zero event loss.
 #[tokio::test]
 async fn empty_coalesced_delta_slices_recover_cleanly_when_later_slice_fails() {
     let f = GraphFixture::start().await;
     let now = now_ms();
     let window = calendar_window(now).unwrap();
     let total = window.end_ms - window.start_ms;
+    let quarter = total / 4;
     let mut expected = BTreeMap::new();
-    // 16 uniform events with limit 5 split into 4 slices (4 events each).
-    for n in 0..16 {
-        let uid = format!("q{n:02}");
-        let at = window.start_ms + ((n as i64 + 1) * total) / 17;
-        f.put(&uid, &uid, at);
-        expected.insert(uid.clone(), uid);
+    // Seed 4 slices with 4, 4, 4, and 6 events at limit 6 (18 total -> 4 quarter slices).
+    for (q, count) in [(0_i64, 4_i64), (1, 4), (2, 4), (3, 6)] {
+        let base = window.start_ms + q * quarter;
+        for n in 0..count {
+            let uid = format!("q{q}-{n}");
+            let at = base + ((n + 1) * quarter) / (count + 1);
+            f.put(&uid, &uid, at);
+            expected.insert(uid.clone(), uid);
+        }
     }
-    f.fake.state().find_count_limit = Some(5);
+    f.fake.state().find_count_limit = Some(6);
 
     let mut run = Run::start(&f).await;
     run.refreshed().await;
-    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    let published = run.cursor().unwrap();
+    assert!(published.0.starts_with("graph4 "));
     assert_eq!(run.titles(), expected);
 
-    // Edit only an event in Slice 4 (Slices 1..3 are empty and coalesce inside `read()`), and
-    // fail Slice 4 (the 4th delta read, after 3 empty slices) with a transient 503.
-    let late_at = window.start_ms + (16 * total) / 17;
-    f.put("q15", "q15-edited", late_at);
-    expected.insert("q15".into(), "q15-edited".into());
+    // Phase 1: edit only an event in Slice 4 (Slices 1..3 are empty and coalesce inside `read()`),
+    // and fail Slice 4 (the 4th delta read) with a transient 503.
+    let late_at = window.start_ms + 3 * quarter + (6 * quarter) / 7;
+    f.put("q3-5", "q3-5-edited", late_at);
+    expected.insert("q3-5".into(), "q3-5-edited".into());
     f.fake.state().fail = Some((3, 1));
 
     let state = run.refresh_to_end().await;
@@ -665,26 +671,37 @@ async fn empty_coalesced_delta_slices_recover_cleanly_when_later_slice_fails() {
             .calendar_checkpoint(run.account)
             .unwrap()
             .is_none(),
-        "coalesced empty slices leave published cursor untouched on slice k+1 503"
+        "coalesced empty slices leave no partial checkpoint on slice k+1 503"
+    );
+    assert_eq!(
+        run.cursor().unwrap(),
+        published,
+        "published cursor must stay unchanged after slice k+1 503"
     );
 
-    // Retry replays from the published cursor and applies Slice 4's edit cleanly.
+    // Retry starts from the unchanged published cursor with `Read::Delta` and applies Slice 4.
+    let reads = f.reads().len();
     run.refresh().await;
+    assert_eq!(f.reads()[reads], Read::Delta);
     assert_eq!(run.titles(), expected);
 
-    // Now grow Slice 4 past `find_count_limit` while Slices 1..3 stay empty: coalesced Slices
-    // 1..3 hit `ErrorExceededFindCountLimit` on Slice 4 -> `CursorExpired` -> fresh snapshot.
-    for extra in 0..2 {
-        let uid = format!("q16-{extra}");
-        f.put(&uid, &uid, late_at + (extra + 1) * 3_600_000);
-        expected.insert(uid.clone(), uid);
-    }
+    // Phase 2: lower limit to 5 without adding unseen events so Slices 1..3 (4 events each) are
+    // genuinely empty and coalesce inside `read()`, then Slice 4 (6 events > 5) hits
+    // `ErrorExceededFindCountLimit` -> `CursorExpired` -> fresh snapshot.
+    f.fake.state().find_count_limit = Some(5);
     let reads = f.reads().len();
     run.refresh().await;
     let after = &f.reads()[reads..];
-    assert!(
-        after.contains(&Read::Delta) && after.contains(&Read::Snapshot),
-        "slice k+1 limit after coalesced empty slices must resnapshot: {after:?}"
+    assert_eq!(
+        &after[..5],
+        &[
+            Read::Delta,
+            Read::Delta,
+            Read::Delta,
+            Read::Delta,
+            Read::Snapshot,
+        ],
+        "Slices 1..3 must coalesce empty deltas before Slice 4 triggers Snapshot: {after:?}"
     );
     assert_eq!(run.titles(), expected);
     assert!(
