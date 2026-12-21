@@ -13,9 +13,12 @@
 //!   primary calendar alone, read from `GET /me/calendar`: the `isDefaultCalendar` flags of the
 //!   list can be missing (an empty list would delete the stored calendar) or be on a shared
 //!   calendar too (its rows would be the primary's again). `changes` refuses any other id.
-//! - The cursor holds the window, the step and Graph's link: a `nextLink` of a `Window` or a
-//!   `Delta` page set, or the `deltaLink` of a finished one. A cursor for another window, or one
-//!   whose link left Graph's root, starts a `Window` snapshot of the engine's window.
+//! - The cursor holds the window, the step and Graph's link (`graph3`): a `nextLink` of a
+//!   `Window` or a `Delta` page set, or the `deltaLink` of a finished one. When Exchange Online
+//!   refuses the whole window with `500 ErrorExceededFindCountLimit`, the source splits the
+//!   window into contiguous slices and stores their links in a bounded `graph4` cursor. A cursor
+//!   for another window, or one whose link left Graph's root, starts a `Window` snapshot of the
+//!   engine's window.
 //! - A single event is a `Single` item keyed by its own immutable id, with that id as
 //!   `instance`: `@removed` carries only the id, so a removal names the same key and the store
 //!   deletes only a SYNCED row of it.
@@ -64,7 +67,7 @@ use serde_json::Value;
 
 use crate::api::{self, PAGE_SIZE};
 use crate::error::{self, Asked, Blocked, Error, Result};
-use crate::event::{Event, EventType, MAX_SLICES, Span};
+use crate::event::{Event, EventType, MAX_CURSOR_BYTES, MAX_LINK_BYTES, MAX_SLICES, Span};
 use crate::{Calendar, Graph};
 use crate::{put, recurrence};
 
@@ -273,7 +276,12 @@ fn parse_span(start: &str, end: &str) -> Option<Span> {
 }
 
 fn parse_slice_link(start: &str, end: &str, link: &str) -> Option<(Span, Url)> {
-    Some((parse_span(start, end)?, api::delta_link(link)?))
+    if link.len() > MAX_LINK_BYTES {
+        return None;
+    }
+    let span = parse_span(start, end)?;
+    let url = api::delta_link(link)?;
+    span.matches_url(&url).then_some((span, url))
 }
 
 fn encode_span(span: Span) -> (String, String) {
@@ -353,6 +361,9 @@ impl Position {
     /// `None` for a cursor of another build or backend, and for a link off Graph's root: a
     /// stored value is not trusted with the token.
     fn decode(cursor: &CalendarCursor) -> Option<Self> {
+        if cursor.0.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
         if let Some(json) = cursor.0.strip_prefix(&format!("{MULTI_CURSOR_TAG} ")) {
             return Self::decode_multi(json);
         }
@@ -367,7 +378,14 @@ impl Position {
             "1" => true,
             _ => return None,
         };
-        let link = api::delta_link(parts.next()?)?;
+        let link_str = parts.next()?;
+        if link_str.len() > MAX_LINK_BYTES {
+            return None;
+        }
+        let link = api::delta_link(link_str)?;
+        if !window.matches_url(&link) {
+            return None;
+        }
         parts.next().is_none().then_some(Self {
             window,
             series,
@@ -376,6 +394,9 @@ impl Position {
     }
 
     fn decode_multi(json: &str) -> Option<Self> {
+        if json.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
         let stored: StoredMulti = serde_json::from_str(json).ok()?;
         let window = parse_span(&stored.window.0, &stored.window.1)?;
         let step = Step::named(&stored.step)?;
@@ -427,6 +448,15 @@ impl Position {
                 RestSlices::Delta(deltas)
             }
         };
+        let mut seen_links = HashSet::new();
+        for (_, url) in done.iter().chain(current.iter()).chain(match &rest {
+            RestSlices::Delta(deltas) => deltas.as_slice(),
+            _ => &[],
+        }) {
+            if !seen_links.insert(url.as_str()) {
+                return None;
+            }
+        }
         let mut all_spans: Vec<Span> = done.iter().map(|(s, _)| *s).collect();
         if let Some((span, _)) = &current {
             all_spans.push(*span);
@@ -577,9 +607,7 @@ impl Graph {
                     series,
                 },
                 Step::Done => {
-                    let mut memo = self.memo();
-                    memo.masters.clear();
-                    memo.delta_live.clear();
+                    self.memo().clear_round();
                     Mode::Delta {
                         starting: true,
                         done: Vec::new(),
@@ -617,9 +645,7 @@ impl Graph {
                     series,
                 },
                 (Step::Done, None, RestSlices::None) => {
-                    let mut memo = self.memo();
-                    memo.masters.clear();
-                    memo.delta_live.clear();
+                    self.memo().clear_round();
                     let mut queue: VecDeque<(Span, Url)> = done.into();
                     let (cur, link) = queue.pop_front().expect("multi cursor has >= 2 slices");
                     Mode::Delta {
@@ -644,29 +670,36 @@ impl Graph {
                 Ok(body) => body,
                 Err(answer) if error::is_find_count_limit(answer.status, &answer.body) => {
                     match &mut mode {
+                        Mode::Window { url, .. } if has_skip_token(url) => {
+                            return Err(error::find_count_expired());
+                        }
                         Mode::Window {
                             done,
                             current,
                             url,
                             rest,
                             ..
-                        } if !has_skip_token(url) && done.len() + 2 + rest.len() <= MAX_SLICES => {
+                        } if done.len() + 2 + rest.len() <= MAX_SLICES => {
                             let Some((left, right)) = current.split() else {
-                                return Err(self.api.failure(&answer, Asked::Delta).await);
+                                return Err(error::find_count_limit());
                             };
                             rest.push_front(right);
                             *current = left;
                             *url = self.delta_url(left);
                             continue;
                         }
+                        Mode::Window { .. } => {
+                            return Err(error::find_count_limit());
+                        }
                         Mode::Delta {
                             starting: true,
                             current,
+                            url,
                             rest,
                             ..
-                        } if 2 + rest.len() <= MAX_SLICES => {
+                        } if !has_skip_token(url) && 2 + rest.len() <= MAX_SLICES => {
                             let Some((left, right)) = current.split() else {
-                                return Err(self.api.failure(&answer, Asked::Delta).await);
+                                return Err(error::find_count_expired());
                             };
                             *self.memo() = Memo {
                                 filling: Some(window),
@@ -684,16 +717,9 @@ impl Graph {
                             };
                             continue;
                         }
-                        Mode::Delta {
-                            starting: false, ..
-                        } => {
-                            return Err(Error::CursorExpired(
-                                "the calendar view passed Microsoft's item limit: sync again from \
-                                 the start"
-                                    .into(),
-                            ));
+                        Mode::Delta { .. } => {
+                            return Err(error::find_count_expired());
                         }
-                        _ => return Err(self.api.failure(&answer, Asked::Delta).await),
                     }
                 }
                 Err(answer) => return Err(self.api.failure(&answer, Asked::Delta).await),
@@ -750,55 +776,58 @@ impl Graph {
                     (Coverage::Delta, *current, multi, *series)
                 }
             };
-            if multi {
-                let mut memo = self.memo();
-                if coverage == Coverage::Delta {
+            enum PageUpdate {
+                Live(Option<Span>),
+                Removed,
+            }
+            // Read-only filtering and master lookup before fallible HTTP calls: Memo is mutated
+            // only once the page is ready to commit.
+            let (wanted, page_updates) = {
+                let memo = self.memo();
+                let same_slice = memo.delta_slice == Some(current_slice);
+                let in_prev_live = |id: &str| {
+                    memo.delta_prev_live.contains(id)
+                        || (!same_slice && memo.delta_slice_live.contains(id))
+                };
+                let in_curr_slice_live =
+                    |id: &str| same_slice && memo.delta_slice_live.contains(id);
+                if multi && coverage == Coverage::Delta {
                     raw.said.retain(|(id, said)| match said {
-                        Said::Live(event) => {
-                            memo.delta_live.insert(id.clone());
-                            if let Some(span) = event.span() {
-                                memo.remember_span(id, span);
-                            }
-                            true
-                        }
+                        Said::Live(_) => true,
                         Said::Removed => {
-                            if memo.delta_live.contains(id) {
+                            if in_prev_live(id) && !in_curr_slice_live(id) {
                                 return false;
                             }
-                            if let Some(span) = memo.spans.get(id)
+                            if !in_curr_slice_live(id)
+                                && let Some(span) = memo.spans.get(id)
                                 && !span.overlaps(&current_slice)
                             {
                                 return false;
                             }
-                            memo.spans.remove(id);
                             true
                         }
                     });
-                } else {
-                    for (id, said) in &raw.said {
-                        match said {
-                            Said::Live(event) => {
-                                if let Some(span) = event.span() {
-                                    memo.remember_span(id, span);
-                                }
-                            }
-                            Said::Removed => {
-                                memo.spans.remove(id);
-                            }
-                        }
-                    }
                 }
-            }
-            let wanted: BTreeSet<String> = {
-                let memo = self.memo();
-                raw.said
+                let page_updates: Vec<(String, PageUpdate)> = raw
+                    .said
+                    .iter()
+                    .map(|(id, said)| match said {
+                        Said::Live(event) => (id.clone(), PageUpdate::Live(event.span())),
+                        Said::Removed => (id.clone(), PageUpdate::Removed),
+                    })
+                    .collect();
+                let wanted: BTreeSet<String> = raw
+                    .said
                     .iter()
                     .filter_map(|(id, said)| match said {
                         Said::Live(event) => member_of(event).map(str::to_owned),
-                        Said::Removed => memo.members.get(id).map(|(series, _)| series.clone()),
+                        Said::Removed => memo.members.get(id).map(|(series, _)| {
+                            memo.id_of(series).unwrap_or_else(|| series.clone())
+                        }),
                     })
                     .filter(|series| !memo.masters.contains_key(series))
-                    .collect()
+                    .collect();
+                (wanted, page_updates)
             };
             let mut fetched = Vec::with_capacity(wanted.len());
             if !wanted.is_empty() {
@@ -809,7 +838,8 @@ impl Graph {
                 }
             }
             let mut memo = self.memo();
-            let mut page = assemble(raw, &mut memo, &fetched);
+            check_page_conflicts(&raw, &memo, &fetched, coverage, current_slice)?;
+            let mut page = assemble_page(raw, &mut memo, &fetched, coverage);
             let series = series
                 || !memo.keys.is_empty()
                 || memo
@@ -928,9 +958,56 @@ impl Graph {
                     }
                 }
             };
-            if !more && coverage == Coverage::Window && memo.filling == Some(window) {
-                memo.complete = Some(window);
-                memo.filling = None;
+            let cursor = Position {
+                window,
+                series,
+                slices,
+            }
+            .encode();
+            if cursor.0.len() > MAX_CURSOR_BYTES {
+                memo.clear_round();
+                return Err(error::find_count_limit());
+            }
+            if coverage == Coverage::Delta {
+                if memo.delta_slice != Some(current_slice) {
+                    let prev: Vec<String> = memo.delta_slice_live.drain().collect();
+                    memo.delta_prev_live.extend(prev);
+                    memo.delta_slice = Some(current_slice);
+                }
+                for (id, update) in page_updates {
+                    match update {
+                        PageUpdate::Live(span) => {
+                            memo.delta_slice_live.insert(id.clone());
+                            if multi && let Some(span) = span {
+                                memo.remember_span(&id, span);
+                            }
+                        }
+                        PageUpdate::Removed => {
+                            memo.delta_slice_live.remove(&id);
+                            memo.delta_prev_live.remove(&id);
+                            if multi {
+                                memo.spans.remove(&id);
+                            }
+                        }
+                    }
+                }
+            } else if multi {
+                for (id, update) in page_updates {
+                    match update {
+                        PageUpdate::Live(Some(span)) => memo.remember_span(&id, span),
+                        PageUpdate::Live(None) => {}
+                        PageUpdate::Removed => {
+                            memo.spans.remove(&id);
+                        }
+                    }
+                }
+            }
+            if !more {
+                if coverage == Coverage::Window && memo.filling == Some(window) {
+                    memo.complete = Some(window);
+                    memo.filling = None;
+                }
+                memo.clear_round();
             }
             drop(memo);
             self.mark_self(&mut page.items);
@@ -938,12 +1015,7 @@ impl Graph {
                 objects: page.objects,
                 items: page.items,
                 removed: page.removed,
-                cursor: Position {
-                    window,
-                    series,
-                    slices,
-                }
-                .encode(),
+                cursor,
                 more,
                 coverage,
                 skipped: page.skipped,
@@ -994,8 +1066,22 @@ pub(crate) struct Memo {
     /// Last known UTC span of each live instance read in a multi-slice calendar: used to ignore
     /// `@removed` notifications from slices that never owned the event.
     spans: HashMap<String, Span>,
-    /// Instance ids already seen live in the multi-slice `Delta` round in progress.
-    delta_live: HashSet<String>,
+    /// The slice currently being read in the `Delta` round in progress.
+    delta_slice: Option<Span>,
+    /// Instance ids seen live in earlier slices of the `Delta` round in progress.
+    delta_prev_live: HashSet<String>,
+    /// Instance ids seen live in `delta_slice` so far.
+    delta_slice_live: HashSet<String>,
+    /// `(series_uid, rid)` pairs emitted as member removals earlier in this `Delta` round.
+    delta_removed_members: HashSet<(String, String)>,
+    /// `(series_uid, rid) -> graph_id` for live plain `Occurrence` items (which emit no
+    /// `CalendarItem`) seen earlier in this `Delta` round.
+    delta_live_plain_members: HashMap<(String, String), String>,
+    /// Graph series ids whose whole-series removal was already emitted in this page set.
+    series_removed: HashSet<String>,
+    /// Graph series ids removed via `Master::Gone` (404) in this page set: a later page or slice
+    /// seeing a live occurrence of one returns `CursorExpired`.
+    removed_masters: HashSet<String>,
 }
 
 impl Memo {
@@ -1066,6 +1152,18 @@ impl Memo {
         }
     }
 
+    /// Clears per-round state between page sets.
+    fn clear_round(&mut self) {
+        self.masters.clear();
+        self.delta_slice = None;
+        self.delta_prev_live.clear();
+        self.delta_slice_live.clear();
+        self.delta_removed_members.clear();
+        self.delta_live_plain_members.clear();
+        self.series_removed.clear();
+        self.removed_masters.clear();
+    }
+
     /// Drops what the memory holds: it is not complete, and the snapshot in progress cannot
     /// make it so.
     fn forget(&mut self) {
@@ -1074,7 +1172,11 @@ impl Memo {
         self.keys.clear();
         self.ids.clear();
         self.spans.clear();
-        self.delta_live.clear();
+        self.delta_slice = None;
+        self.delta_prev_live.clear();
+        self.delta_slice_live.clear();
+        self.delta_removed_members.clear();
+        self.delta_live_plain_members.clear();
         self.complete = None;
         self.filling = None;
     }
@@ -1258,11 +1360,9 @@ fn parse_page(body: &Value) -> Result<Raw> {
     })
 }
 
-/// The items of a page, with the masters read for it (`fetched`, kept in the memo for the
-/// rest of the page set): a converted series as its master and its exceptions, any other event
-/// as the delta read gives it.
-fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
-    // A second event with the key of another (a create Graph made twice) keeps its own id.
+/// Resolves `fetched` masters against `memo` without mutating `memo`: a second event with the
+/// key of another (a create Graph made twice) keeps its own id.
+fn resolve_fetched(memo: &Memo, fetched: &[(String, Master)]) -> Vec<(String, Master)> {
     let mut own = Vec::with_capacity(fetched.len());
     for (series, master) in fetched {
         let master = match master {
@@ -1272,13 +1372,137 @@ fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
                 copy.object.uid.clone_from(series);
                 Master::Mapped(Arc::new(copy))
             }
-            Master::Mapped(mapped) => {
-                memo.alias(series, &mapped.item.key.uid);
-                master.clone()
-            }
             _ => master.clone(),
         };
         own.push((series.clone(), master));
+    }
+    own
+}
+
+/// Checks for cross-page/cross-slice conflicts that cannot be repaired inside a staged page set
+/// (without mutating `memo`):
+/// - A live occurrence for a series already removed via `Master::Gone` earlier in this page set.
+/// - In a `Delta` round, a live plain `Occurrence` (which emits no `CalendarItem` to cancel a
+///   staged removal) conflicting with an earlier member removal for the same `(series_uid, rid)`,
+///   or a `@removed` member conflicting with a live plain `Occurrence` from an earlier slice or a
+///   different Graph id.
+fn check_page_conflicts(
+    raw: &Raw,
+    memo: &Memo,
+    fetched: &[(String, Master)],
+    coverage: Coverage,
+    current_slice: Span,
+) -> Result<()> {
+    let own = resolve_fetched(memo, fetched);
+    let master_for = |series: &str| {
+        own.iter()
+            .find(|(s, _)| s == series)
+            .map(|(_, m)| m)
+            .or_else(|| memo.masters.get(series))
+    };
+    let mut page_live_series = HashSet::new();
+    for (_, said) in &raw.said {
+        if let Said::Live(event) = said
+            && let Some(series) = member_of(event)
+        {
+            if memo.removed_masters.contains(series) {
+                return Err(Error::CursorExpired(
+                    "the calendar sync needs a fresh window snapshot".into(),
+                ));
+            }
+            page_live_series.insert(series);
+        }
+    }
+    if coverage != Coverage::Delta {
+        return Ok(());
+    }
+    let will_remove_series = |graph_series: &str| {
+        memo.series_removed.contains(graph_series)
+            || own.iter().any(|(s, m)| {
+                s == graph_series
+                    && match m {
+                        Master::Unknown => true,
+                        Master::Gone => !page_live_series.contains(graph_series),
+                        _ => false,
+                    }
+            })
+    };
+    let same_slice = memo.delta_slice == Some(current_slice);
+    let in_curr_slice_live = |id: &str| same_slice && memo.delta_slice_live.contains(id);
+    let mut page_removed: HashSet<(String, String)> = HashSet::new();
+    let mut page_cancelled_removals: HashSet<(String, String)> = HashSet::new();
+    let mut page_live_plain: HashMap<(String, String), String> = HashMap::new();
+    for (id, said) in &raw.said {
+        match said {
+            Said::Removed => {
+                if let Some((series, rid)) = memo.members.get(id) {
+                    let graph_series = memo.id_of(series).unwrap_or_else(|| series.clone());
+                    if !will_remove_series(&graph_series) {
+                        let key = (series.clone(), rid.clone());
+                        if page_live_plain.contains_key(&key) {
+                            return Err(Error::CursorExpired(
+                                "the calendar sync needs a fresh window snapshot".into(),
+                            ));
+                        }
+                        if let Some(live_id) = memo.delta_live_plain_members.get(&key)
+                            && (live_id != id || !in_curr_slice_live(id))
+                        {
+                            return Err(Error::CursorExpired(
+                                "the calendar sync needs a fresh window snapshot".into(),
+                            ));
+                        }
+                        page_cancelled_removals.remove(&key);
+                        page_removed.insert(key);
+                    }
+                }
+            }
+            Said::Live(event) => {
+                if let Some(series) = member_of(event)
+                    && let Some(Master::Mapped(mapped)) = master_for(series)
+                    && let Some((rid, opt_item)) = member((**event).clone(), mapped)
+                {
+                    let key = (mapped.item.key.uid.clone(), rid);
+                    if opt_item.is_none() {
+                        if page_removed.contains(&key)
+                            || (memo.delta_removed_members.contains(&key)
+                                && !page_cancelled_removals.contains(&key))
+                        {
+                            return Err(Error::CursorExpired(
+                                "the calendar sync needs a fresh window snapshot".into(),
+                            ));
+                        }
+                        page_live_plain.insert(key, id.clone());
+                    } else {
+                        page_removed.remove(&key);
+                        page_live_plain.remove(&key);
+                        page_cancelled_removals.insert(key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The items of a page, with the masters read for it (`fetched`, kept in the memo for the
+/// rest of the page set): a converted series as its master and its exceptions, any other event
+/// as the delta read gives it.
+#[cfg(test)]
+fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
+    assemble_page(raw, memo, fetched, Coverage::Delta)
+}
+
+fn assemble_page(
+    raw: Raw,
+    memo: &mut Memo,
+    fetched: &[(String, Master)],
+    coverage: Coverage,
+) -> Read {
+    let own = resolve_fetched(memo, fetched);
+    for (series, master) in &own {
+        if let Master::Mapped(mapped) = master {
+            memo.alias(series, &mapped.item.key.uid);
+        }
     }
     let fetched = own.as_slice();
     for (series, master) in fetched {
@@ -1311,11 +1535,12 @@ fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
             Said::Removed => {
                 if let Some((series, rid)) = memo.members.remove(&id) {
                     let graph_series = memo.id_of(&series).unwrap_or_else(|| series.clone());
-                    let series_gone = matches!(
-                        memo.masters.get(&graph_series),
-                        Some(Master::Gone | Master::Unknown)
-                    );
-                    if !series_gone {
+                    if !memo.series_removed.contains(&graph_series) {
+                        if coverage == Coverage::Delta {
+                            let member_key = (series.clone(), rid.clone());
+                            memo.delta_live_plain_members.remove(&member_key);
+                            memo.delta_removed_members.insert(member_key);
+                        }
                         page.removed.push(ItemKey {
                             uid: series,
                             recurrence_id: Some(rid),
@@ -1338,6 +1563,15 @@ fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
                 live.insert(series.clone());
                 match member(event, &mapped) {
                     Some((rid, item)) => {
+                        let member_key = (mapped.item.key.uid.clone(), rid.clone());
+                        if coverage == Coverage::Delta {
+                            if item.is_none() {
+                                memo.delta_live_plain_members.insert(member_key, id.clone());
+                            } else {
+                                memo.delta_removed_members.remove(&member_key);
+                                memo.delta_live_plain_members.remove(&member_key);
+                            }
+                        }
                         memo.remember(id, mapped.item.key.uid.clone(), rid);
                         page.items.extend(item);
                     }
@@ -1373,8 +1607,13 @@ fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
             _ => false,
         };
         if leaves {
+            memo.series_removed.insert(series.clone());
+            if matches!(master, Master::Gone) {
+                memo.removed_masters.insert(series.clone());
+            }
             // The series key takes its rows; a removed occurrence would stay as a marker.
             let key = memo.key_of(series);
+            memo.delta_removed_members.retain(|(uid, _)| uid != &key);
             page.removed
                 .retain(|k| k.uid != key || k.recurrence_id.is_none());
             page.removed.push(series_key(&key));
@@ -1663,6 +1902,8 @@ mod tests {
         );
     }
 
+    const DELTA2: &str = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=d2";
+
     #[test]
     fn a_multi_slice_cursor_round_trips_and_rejects_foreign_or_gapped_slices() {
         let whole = window();
@@ -1674,7 +1915,7 @@ mod tests {
                 step: Step::Done,
                 done: vec![
                     (left, Url::parse(DELTA).unwrap()),
-                    (right, Url::parse(DELTA).unwrap()),
+                    (right, Url::parse(DELTA2).unwrap()),
                 ],
                 current: None,
                 rest: RestSlices::None,
@@ -1686,6 +1927,62 @@ mod tests {
 
         let foreign = CalendarCursor(cursor.0.replace("graph.microsoft.com", "graph.example.com"));
         assert_eq!(Position::decode(&foreign), None);
+
+        // Duplicate slice links are rejected.
+        let duplicate = Position {
+            window: whole,
+            series: true,
+            slices: Slices::Multi {
+                step: Step::Done,
+                done: vec![
+                    (left, Url::parse(DELTA).unwrap()),
+                    (right, Url::parse(DELTA).unwrap()),
+                ],
+                current: None,
+                rest: RestSlices::None,
+            },
+        }
+        .encode();
+        assert_eq!(Position::decode(&duplicate), None);
+
+        // Un-tokenized slice links must match their declared bounds.
+        let ok_untokenized = Url::parse(&format!(
+            "https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime={}&endDateTime={}",
+            right.start, right.end
+        ))
+        .unwrap();
+        let step_window = Position {
+            window: whole,
+            series: false,
+            slices: Slices::Multi {
+                step: Step::Window,
+                done: vec![(left, Url::parse(DELTA).unwrap())],
+                current: Some((right, ok_untokenized)),
+                rest: RestSlices::Window(Vec::new()),
+            },
+        };
+        assert_eq!(Position::decode(&step_window.encode()), Some(step_window));
+        let wrong_bounds = Url::parse(&format!(
+            "https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime={}&endDateTime={}",
+            left.start, left.end
+        ))
+        .unwrap();
+        let bad_window = Position {
+            window: whole,
+            series: false,
+            slices: Slices::Multi {
+                step: Step::Window,
+                done: vec![(left, Url::parse(DELTA).unwrap())],
+                current: Some((right, wrong_bounds)),
+                rest: RestSlices::Window(Vec::new()),
+            },
+        }
+        .encode();
+        assert_eq!(Position::decode(&bad_window), None);
+
+        // Cursors past MAX_CURSOR_BYTES are rejected before JSON parsing.
+        let oversized = CalendarCursor(format!("graph4 {}", "a".repeat(MAX_CURSOR_BYTES)));
+        assert_eq!(Position::decode(&oversized), None);
 
         let gap = Position {
             window: whole,
@@ -1699,7 +1996,7 @@ mod tests {
                             start: Timestamp::from_second(right.start.as_second() + 60).unwrap(),
                             end: right.end,
                         },
-                        Url::parse(DELTA).unwrap(),
+                        Url::parse(DELTA2).unwrap(),
                     ),
                 ],
                 current: None,
@@ -2194,6 +2491,137 @@ mod tests {
             uid: "s1".into(),
             recurrence_id: None
         }));
+    }
+
+    /// M6 regression: in a single-window delta, if page 1 gets `Master::Gone` alongside a live
+    /// occurrence (`leaves == false`, series NOT removed), a later page's `@removed` occurrence
+    /// must still emit its `(series, rid)` removal marker.
+    #[test]
+    fn gone_master_with_live_instance_keeps_later_page_occurrence_removal() {
+        let mut memo = Memo::default();
+        memo.remember("s1-o1".into(), "s1".into(), "20261127T090000Z".into());
+        let page1 = assembled(
+            json!({
+                "value": [member("s1-o0", "occurrence", "2026-11-20T09:00:00Z")],
+                "@odata.nextLink": NEXT
+            }),
+            &mut memo,
+            &[("s1".into(), Master::Gone)],
+        );
+        assert!(page1.removed.is_empty());
+        assert_eq!(page1.skipped, 1);
+        assert!(!memo.series_removed.contains("s1"));
+
+        let page2 = assembled(
+            json!({
+                "value": [{ "id": "s1-o1", "@removed": { "reason": "deleted" } }],
+                "@odata.deltaLink": DELTA
+            }),
+            &mut memo,
+            &[],
+        );
+        assert!(page2.removed.contains(&ItemKey {
+            uid: "s1".into(),
+            recurrence_id: Some("20261127T090000Z".into()),
+        }));
+    }
+
+    /// M5: if page 1 removes a series via `Master::Gone`, a later page/slice seeing a live
+    /// occurrence for that series returns `CursorExpired` so staged removals are discarded.
+    #[test]
+    fn live_occurrence_after_master_gone_removal_expires_cursor() {
+        let whole = window();
+        let (left, right) = whole.split().unwrap();
+        let mut memo = Memo::default();
+        memo.remember("s1-o0".into(), "s1".into(), "20261120T090000Z".into());
+        let page1 = assembled(
+            json!({
+                "value": [{ "id": "s1-o0", "@removed": { "reason": "deleted" } }],
+                "@odata.deltaLink": DELTA
+            }),
+            &mut memo,
+            &[("s1".into(), Master::Gone)],
+        );
+        assert!(page1.removed.contains(&ItemKey {
+            uid: "s1".into(),
+            recurrence_id: None
+        }));
+        assert!(memo.removed_masters.contains("s1"));
+
+        let raw2 = parse_page(&json!({
+            "value": [member("s1-o1", "occurrence", "2026-11-27T09:00:00Z")],
+            "@odata.deltaLink": DELTA2
+        }))
+        .unwrap();
+        let err = check_page_conflicts(&raw2, &memo, &[], Coverage::Delta, right).unwrap_err();
+        assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+        // Same check holds during a Window snapshot too.
+        let err = check_page_conflicts(&raw2, &memo, &[], Coverage::Window, left).unwrap_err();
+        assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+    }
+
+    /// M2: cross-slice `@removed` followed by a live plain `Occurrence` (or a live plain
+    /// `Occurrence` followed by a `@removed` under a different id) returns `CursorExpired`
+    /// without mutating `Memo`, whereas same-slice same-id cancellation is allowed.
+    #[test]
+    fn cross_slice_removed_and_live_plain_occurrence_expires_cursor() {
+        let whole = window();
+        let (left, right) = whole.split().unwrap();
+        let mapped = fetched(weekly_master("s1"));
+
+        // Direction 1: Slice A emits `@removed` for (s1, rid), Slice B sees live plain Occurrence.
+        let mut memo = Memo::default();
+        memo.remember("s1-o1".into(), "s1".into(), "20261127T090000Z".into());
+        let p1 = assembled(
+            json!({
+                "value": [{ "id": "s1-o1", "@removed": { "reason": "deleted" } }],
+                "@odata.deltaLink": DELTA
+            }),
+            &mut memo,
+            &mapped,
+        );
+        assert!(p1.removed.contains(&ItemKey {
+            uid: "s1".into(),
+            recurrence_id: Some("20261127T090000Z".into()),
+        }));
+        let raw_live = parse_page(&json!({
+            "value": [member("s1-o1", "occurrence", "2026-11-27T09:00:00Z")],
+            "@odata.deltaLink": DELTA2
+        }))
+        .unwrap();
+        let err = check_page_conflicts(&raw_live, &memo, &[], Coverage::Delta, right).unwrap_err();
+        assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+
+        // Direction 2: Slice A sees live plain Occurrence (id `s1-o1`), Slice B removes `s1-o1-old`
+        // for the same (s1, rid).
+        let mut memo = Memo::default();
+        memo.remember("s1-o1-old".into(), "s1".into(), "20261127T090000Z".into());
+        memo.delta_slice = Some(left);
+        assembled(
+            json!({
+                "value": [member("s1-o1", "occurrence", "2026-11-27T09:00:00Z")],
+                "@odata.deltaLink": DELTA
+            }),
+            &mut memo,
+            &mapped,
+        );
+        memo.delta_slice_live.insert("s1-o1".into());
+        let raw_rem_other = parse_page(&json!({
+            "value": [{ "id": "s1-o1-old", "@removed": { "reason": "deleted" } }],
+            "@odata.deltaLink": DELTA2
+        }))
+        .unwrap();
+        let err =
+            check_page_conflicts(&raw_rem_other, &memo, &[], Coverage::Delta, right).unwrap_err();
+        assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+
+        // Same-slice, same-id: page 1 sees live plain `s1-o1`, page 2 removes `s1-o1` -> allowed.
+        let raw_rem_same = parse_page(&json!({
+            "value": [{ "id": "s1-o1", "@removed": { "reason": "deleted" } }],
+            "@odata.deltaLink": DELTA2
+        }))
+        .unwrap();
+        assert!(check_page_conflicts(&raw_rem_same, &memo, &[], Coverage::Delta, left).is_ok());
     }
 
     #[test]

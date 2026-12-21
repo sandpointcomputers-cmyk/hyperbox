@@ -688,7 +688,8 @@ async fn a_window_over_the_find_count_limit_splits_and_syncs_every_event() {
     assert!(!store.events.contains_key("y0-02"), "deleted event gone");
 }
 
-/// A narrow slice that still exceeds the find count limit returns `Server` instead of looping.
+/// A narrow slice that still exceeds the find count limit returns `Rejected` instead of looping
+/// or retrying a permanent failure.
 #[tokio::test]
 async fn a_window_over_the_find_count_limit_at_the_smallest_slice_fails() {
     let fake = FakeGraph::start().await;
@@ -705,12 +706,66 @@ async fn a_window_over_the_find_count_limit_at_the_smallest_slice_fails() {
     };
     let graph = client(&fake);
     let err = sync(&graph, &mut Store::default(), tiny).await.unwrap_err();
-    assert!(matches!(err, Error::Server { .. }), "{err:?}");
-    assert!(err.to_string().contains("ErrorExceededFindCountLimit"));
+    assert!(matches!(err, Error::Rejected(_)), "{err:?}");
     let deltas = fake
         .take_seen()
         .iter()
         .filter(|s| s.path.ends_with("/delta"))
         .count();
     assert_eq!(deltas, 1);
+}
+
+/// When a `Graph::changes` delta round or `$skiptoken` page hits `ErrorExceededFindCountLimit`,
+/// it returns `CursorExpired` so the caller discards staged progress and runs a fresh window.
+#[tokio::test]
+async fn find_count_limit_on_delta_or_skiptoken_returns_cursor_expired() {
+    let fake = FakeGraph::start().await;
+    for n in 0..4 {
+        let month = 1 + n * 2;
+        fake.put(
+            MAIN,
+            single(
+                &format!("e{n}"),
+                &format!("Event {n}"),
+                &format!("2026-{month:02}-10T09:00:00"),
+                &format!("2026-{month:02}-10T10:00:00"),
+            ),
+        );
+    }
+    let graph = client(&fake);
+    let mut store = Store::default();
+
+    // First: `$skiptoken` FindCount limit during Window returns CursorExpired.
+    fake.state().max_page = Some(2);
+    fake.state().fail_next_skiptoken_find_count_limit = true;
+    let err = sync(&graph, &mut store, window()).await.unwrap_err();
+    assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+    assert!(store.cursor.is_none());
+
+    // Fresh retry succeeds and publishes a cursor.
+    let coverage = sync(&graph, &mut store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Window);
+    assert_eq!(store.events.len(), 4);
+    assert!(store.cursor.is_some());
+
+    // Calendar grows past find_count_limit (even with just 1 new event): Delta returns CursorExpired.
+    fake.put(
+        MAIN,
+        single(
+            "e4",
+            "Event 4",
+            "2027-06-10T09:00:00",
+            "2027-06-10T10:00:00",
+        ),
+    );
+    fake.state().find_count_limit = Some(4);
+    let err = sync(&graph, &mut store, window()).await.unwrap_err();
+    assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+
+    // Clearing the expired cursor lets a fresh Window split and sync all 5 events.
+    store.cursor = None;
+    let coverage = sync(&graph, &mut store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Window);
+    assert_eq!(store.events.len(), 5);
+    assert!(store.cursor.is_some());
 }

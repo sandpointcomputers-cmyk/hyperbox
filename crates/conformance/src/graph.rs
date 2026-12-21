@@ -203,9 +203,16 @@ pub struct GraphState {
     pub cut: Option<(usize, Arc<Notify>)>,
     /// Page links go to `graph.microsoft.com.example.com`: a client must not follow them.
     pub foreign_links: bool,
-    /// When a `calendarView/delta` round expands to more than this many entries, the fake answers
+    /// When the live expanded instances inside a `calendarView/delta` slice's window exceed this
+    /// count (on either an initial window read or a `$deltatoken` read), the fake answers
     /// `500 ErrorExceededFindCountLimit`, as Exchange Online does past 1,000 items.
     pub find_count_limit: Option<usize>,
+    /// When `true`, the next `$skiptoken` delta read answers `500 ErrorExceededFindCountLimit`
+    /// once (then clears).
+    pub fail_next_skiptoken_find_count_limit: bool,
+    /// Extra entries appended to the next `$deltatoken` round (then cleared), e.g. to simulate a
+    /// mid-slice deletion arriving on a later `$skiptoken` page.
+    pub next_delta_extra: Vec<Value>,
     /// The calendars `/me/calendars` flags `isDefaultCalendar`; `None`: the default one. A
     /// shared calendar can carry the flag too, or the flag can be missing.
     pub default_flags: Option<Vec<String>>,
@@ -927,6 +934,10 @@ fn delta(
         ROOT
     };
     let round = if let Some(skip) = query.get("$skiptoken") {
+        if state.fail_next_skiptoken_find_count_limit {
+            state.fail_next_skiptoken_find_count_limit = false;
+            return error(500, "ErrorExceededFindCountLimit");
+        }
         match state.rounds.get(skip) {
             Some(round) if round.calendar == calendar => round.clone(),
             _ => return error(400, "ErrorInvalidUrlQuery"),
@@ -942,12 +953,13 @@ fn delta(
         if link.calendar != calendar {
             return error(400, "ErrorInvalidUrlQuery");
         }
-        let round = changes(state, link);
-        if state
-            .find_count_limit
-            .is_some_and(|limit| round.entries.len() > limit)
-        {
+        let expanded = first(state, calendar, link.window.clone()).entries.len();
+        if state.find_count_limit.is_some_and(|limit| expanded > limit) {
             return error(500, "ErrorExceededFindCountLimit");
+        }
+        let mut round = changes(state, link);
+        if !state.next_delta_extra.is_empty() {
+            round.entries.append(&mut state.next_delta_extra);
         }
         round
     } else {

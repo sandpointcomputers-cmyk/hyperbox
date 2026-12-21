@@ -11,6 +11,7 @@ use hyperbox_conformance::graph_calendar::{GraphFixture, MAIN};
 use hyperbox_conformance::graph_series::{self, zone};
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::calendar::{CalendarCursor, CalendarRange, Occurrence, When};
+use hyperbox_core::contract::store::Store;
 use hyperbox_sync::{AccountState, calendar_window};
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
@@ -853,12 +854,260 @@ async fn daily_series_over_find_count_limit_splits_and_keeps_parity() {
         let d = &id[id.len() - 8..];
         format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
     };
-    // Cancel an early occurrence and edit a late occurrence in one delta refresh.
+    // Cancel an early occurrence and edit a late occurrence strictly inside the final slice.
     f.fake.cancel_occurrence("daily", &day(&ids[20]));
-    f.fake.make_exception(&ids[ids.len() - 60], |e| {
+    f.fake.make_exception(&ids[ids.len() - 90], |e| {
         e.insert("subject".into(), "Daily check-in (special)".into());
     });
     run.refresh().await;
+    let shown = week(&run);
+    assert!(
+        shown
+            .iter()
+            .any(|(title, _, _)| title == "Daily check-in (special)"),
+        "edited late exception must appear inside the window"
+    );
+    same(&shown, &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// M2: in a multi-slice delta, an exception that previously lived in Slice A and reverts to a
+/// plain `Occurrence` in Slice B (or a live plain `Occurrence` in Slice A alongside `@removed`
+/// for a replaced id of the same `(series, rid)` in Slice B) triggers `CursorExpired` -> fresh
+/// snapshot instead of writing a `removed: true` tombstone that hides the live meeting.
+#[tokio::test]
+async fn cross_slice_reverted_plain_occurrence_stays_visible() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
     same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+
+    // Direction 1: move a Slice B occurrence into Slice A as an exception, sync, then revert it
+    // back to a plain `Occurrence` in Slice B.
+    let early_sample = f.fake.event(&ids[20]).unwrap();
+    let slice_a_start = early_sample["start"].clone();
+    let slice_a_end = early_sample["end"].clone();
+    let slice_b_id = ids[400].clone();
+    let slice_b_orig = f.fake.event(&slice_b_id).unwrap();
+    let slice_b_start = slice_b_orig["start"].clone();
+    let slice_b_end = slice_b_orig["end"].clone();
+
+    f.fake.make_exception(&slice_b_id, |e| {
+        e.insert("start".into(), slice_a_start.clone());
+        e.insert("end".into(), slice_a_end.clone());
+    });
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Revert back to a plain Occurrence in Slice B: Slice A sends `@removed`, Slice B sends a
+    // live plain `Occurrence` (which emits no CalendarItem).
+    f.fake.edit(&slice_b_id, |e| {
+        e.insert("type".into(), "occurrence".into());
+        e.insert("start".into(), slice_b_start);
+        e.insert("end".into(), slice_b_end);
+    });
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "reverted plain occurrence after cross-slice @removed must expire cursor and resnapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    same(&week(&run), &graphs_instances(&f));
+    // Must stay visible across subsequent deltas too.
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Direction 2: move a Slice A occurrence into Slice B as an exception, sync, then restore it
+    // as a plain Occurrence in Slice A under a new Graph id while deleting the old Slice B id.
+    let slice_a_id = ids[30].clone();
+    let slice_a_orig = f.fake.event(&slice_a_id).unwrap();
+    let slice_b_target = f.fake.event(&ids[410]).unwrap();
+    f.fake.make_exception(&slice_a_id, |e| {
+        e.insert("start".into(), slice_b_target["start"].clone());
+        e.insert("end".into(), slice_b_target["end"].clone());
+    });
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut restored = slice_a_orig;
+    restored["id"] = format!("{slice_a_id}-restored").into();
+    restored["type"] = "occurrence".into();
+    f.fake.put(MAIN, restored);
+    f.fake.delete(&slice_a_id);
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "cross-slice @removed under replaced id must expire cursor and resnapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    same(&week(&run), &graphs_instances(&f));
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// M11: a Hyperbox-created series (whose master carries a `hb1.<req>.<uid>` `transactionId`)
+/// synced across split slices resolves its Graph id via `memo.id_of(&series)` when an occurrence
+/// is cancelled, instead of requesting the client UUID and deleting the whole series with 404.
+#[tokio::test]
+async fn split_hyperbox_created_series_cancels_occurrence_without_404() {
+    const CLIENT_UID: &str = "6f1c2b9a-5d1e-4c3b-9a7f-2e8d4c1b0a9e";
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let mut daily = timed(
+        "daily-graph",
+        "Daily sync",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    daily["transactionId"] =
+        format!("hb1.00000000-0000-4000-8000-0000000000a1.{CLIENT_UID}").into();
+    f.fake.put_series(MAIN, daily, horizon());
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    assert_eq!(stored(&run, "master"), 1);
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-graph-"))
+        .cloned()
+        .collect();
+    ids.sort();
+    let day = |id: &str| {
+        let d = &id[id.len() - 8..];
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    };
+    let before = week(&run).len();
+    f.fake.cancel_occurrence("daily-graph", &day(&ids[20]));
+    run.refresh().await;
+    assert_eq!(stored(&run, "master"), 1, "master must not 404 on cancel");
+    assert_eq!(week(&run).len(), before - 1);
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}
+
+/// M7: if a `series_master` GET fails transiently (503) on a later slice of a multi-slice delta,
+/// `Memo` must not have been mutated prematurely before the HTTP call, so a subsequent retry sees
+/// clean state (a deletion arriving on retry is not dropped by stale `delta_live`).
+#[tokio::test]
+async fn failed_master_fetch_in_later_slice_does_not_pollute_memo_on_retry() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+
+    // A second series and a single event strictly inside the second half of the window.
+    let late_start = today().checked_add(365.days()).unwrap();
+    let late = timed(
+        "late-series",
+        "Late weekly",
+        "W. Europe Standard Time",
+        late_start,
+        Time::new(14, 0, 0, 0).unwrap(),
+        30,
+        json!({ "type": "weekly", "interval": 1, "daysOfWeek": ["monday"], "firstDayOfWeek": "monday" }),
+        json!({ "type": "numbered", "numberOfOccurrences": 5 }),
+    );
+    f.fake.put_series(MAIN, late, horizon());
+    let late_ms = late_start
+        .to_datetime(Time::new(16, 0, 0, 0).unwrap())
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
+    f.put("late-single", "Late Single", late_ms);
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    same(&week(&run), &graphs_instances(&f));
+
+    let late_occ = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .find(|id| id.starts_with("late-series-"))
+        .cloned()
+        .unwrap();
+    // Touch `late-single` and `late-series` (both in a later slice), and fail the master GET
+    // with 503 after earlier slices have already staged a checkpoint continuation.
+    f.put("late-single", "Late Single (edited)", late_ms);
+    f.fake.make_exception(&late_occ, |e| {
+        e.insert("subject".into(), "Late weekly (moved)".into());
+    });
+    f.fake.state().item_faults.push_back(503);
+
+    let state = run.refresh_to_end().await;
+    assert!(
+        matches!(state, AccountState::Offline(Error::Server { .. })),
+        "{state:?}"
+    );
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_some(),
+        "transient 503 mid-delta keeps staged checkpoint for retry"
+    );
+
+    // Delete `late-single` before retry: retry must apply the deletion (not drop it due to
+    // premature Memo mutation from the failed 503 attempt).
+    f.delete("late-single");
+    run.refresh().await;
+    let shown = week(&run);
+    assert!(
+        !shown.iter().any(|(t, _, _)| t.starts_with("Late Single")),
+        "deleted single event must not survive after 503 retry"
+    );
+    same(&shown, &graphs_instances(&f));
     run.stop().await;
 }

@@ -7,6 +7,8 @@
 //! | 403 `ErrorAccessDenied` or `Authorization_RequestDenied` to the calendar list, a delta page or a send | `Blocked(AdminConsent)`: the tenant did not approve Hyperbox (for a send: the token has no `Mail.Send`) |
 //! | other 403 (one event read, such as a private master in a shared calendar; a write to a calendar the person cannot change) | `Rejected` |
 //! | a delta answer 410, or a 4xx with `syncStateNotFound` or `resyncRequired` | `CursorExpired`: sync again from the start (the calendar window, the mail folder) |
+//! | a `calendarView/delta` 5xx with `ErrorExceededFindCountLimit` that cannot split further (at the smallest slice or slice cap) | `Rejected`: retrying the same slice gives the same refusal |
+//! | a `calendarView/delta` 5xx with `ErrorExceededFindCountLimit` on a `$skiptoken` or delta page | `CursorExpired`: drop staged progress and sync again from the start |
 //! | other 404, 410 | `NotFound` |
 //! | a message's MIME: 404 without `ErrorItemNotFound` | `Server`: the message may still be there |
 //! | a message's MIME over 64 MB | `Rejected`: the same message is always as large |
@@ -40,10 +42,10 @@ const BUSY_WAIT: u64 = 30;
 
 /// The `ResponseHook`: the seconds to wait after a "too much, slow down" answer. A 429 is
 /// also Graph's answer to a fifth request in flight (`MailboxConcurrency`).
-pub(crate) fn busy(status: StatusCode, headers: &HeaderMap, _body: &[u8]) -> Option<u64> {
+pub(crate) fn busy(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Option<u64> {
     match status {
         StatusCode::TOO_MANY_REQUESTS => retry_after(headers).or(Some(BUSY_WAIT)),
-        s if s.is_server_error() => retry_after(headers),
+        s if s.is_server_error() && !is_find_count_limit(s, body) => retry_after(headers),
         _ => None,
     }
 }
@@ -296,6 +298,23 @@ pub(crate) fn page_too_large() -> Error {
     Error::Rejected("an item in this Outlook mailbox is too large for this app to read".into())
 }
 
+/// A `calendarView/delta` slice still over Exchange Online's FindCount limit at the smallest
+/// slice or slice cap: the same request gives the same refusal, so a retry cannot help.
+pub(crate) fn find_count_limit() -> Error {
+    Error::Rejected(
+        "a time slice of this Outlook calendar has too many events for Microsoft Graph to expand"
+            .into(),
+    )
+}
+
+/// A `calendarView/delta` delta or `$skiptoken` page hit Exchange Online's FindCount limit:
+/// drop staged progress and sync again from the start.
+pub(crate) fn find_count_expired() -> Error {
+    Error::CursorExpired(
+        "the calendar view passed Microsoft's item limit: sync again from the start".into(),
+    )
+}
+
 /// A next or delta link that is not on Graph: the token never goes there.
 pub(crate) fn foreign_link() -> Error {
     server("Microsoft Graph sent a link to another address")
@@ -426,6 +445,27 @@ mod tests {
             &body("ErrorExceededFindCountLimit")
         ));
         assert!(!is_find_count_limit(StatusCode::INTERNAL_SERVER_ERROR, b""));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "60".parse().unwrap());
+        assert_eq!(
+            busy(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &headers,
+                &body("ErrorExceededFindCountLimit")
+            ),
+            None
+        );
+        assert_eq!(
+            busy(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &headers,
+                &body("ErrorInternalServerError")
+            ),
+            Some(60)
+        );
+        assert!(matches!(find_count_limit(), Error::Rejected(_)));
+        assert!(matches!(find_count_expired(), Error::CursorExpired(_)));
     }
 
     #[test]

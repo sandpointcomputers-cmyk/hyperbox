@@ -8,6 +8,7 @@
 
 use jiff::Timestamp;
 use jiff::civil::DateTime;
+use reqwest::Url;
 use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -155,7 +156,11 @@ impl DateTimeTimeZone {
 /// answers `ErrorExceededFindCountLimit` (1 hour).
 pub(crate) const MIN_SLICE_SECS: i64 = 3_600;
 /// Most slices one cursor may carry, so a stored cursor cannot ask for unbounded work.
-pub(crate) const MAX_SLICES: usize = 1024;
+pub(crate) const MAX_SLICES: usize = 256;
+/// Largest encoded cursor string accepted or emitted (checked before JSON deserialization).
+pub(crate) const MAX_CURSOR_BYTES: usize = 256 * 1024;
+/// Largest single Graph URL accepted inside a stored cursor.
+pub(crate) const MAX_LINK_BYTES: usize = 4 * 1024;
 
 /// A UTC time range: an event's, or the sync window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,12 +177,30 @@ impl Span {
 
     /// Splits this range into two adjacent non-empty halves of at least [`MIN_SLICE_SECS`] each.
     pub(crate) fn split(self) -> Option<(Span, Span)> {
-        let secs = self.end.as_second().checked_sub(self.start.as_second())?;
-        if secs < MIN_SLICE_SECS * 2 {
+        let min_ms = MIN_SLICE_SECS * 1_000;
+        let dur_ms = self
+            .end
+            .as_millisecond()
+            .checked_sub(self.start.as_millisecond())?;
+        if dur_ms < min_ms * 2 {
             return None;
         }
-        let mid = Timestamp::from_second(self.start.as_second() + secs / 2).ok()?;
-        (self.start < mid && mid < self.end).then_some((
+        let mid_ms = self.start.as_millisecond().checked_add(dur_ms / 2)?;
+        let floor_s = mid_ms.div_euclid(1_000);
+        let mid_s = if floor_s * 1_000 - self.start.as_millisecond() >= min_ms {
+            floor_s
+        } else {
+            floor_s + 1
+        };
+        let mid = Timestamp::from_second(mid_s).ok()?;
+        let left_ms = mid
+            .as_millisecond()
+            .checked_sub(self.start.as_millisecond())?;
+        let right_ms = self
+            .end
+            .as_millisecond()
+            .checked_sub(mid.as_millisecond())?;
+        (self.start < mid && mid < self.end && left_ms >= min_ms && right_ms >= min_ms).then_some((
             Span {
                 start: self.start,
                 end: mid,
@@ -187,6 +210,41 @@ impl Span {
                 end: self.end,
             },
         ))
+    }
+
+    /// Whether `url` is a valid delta/page URL for this slice: tokenized links (`$deltatoken` or
+    /// `$skiptoken`) are owned by Graph; un-tokenized links must declare exact matching
+    /// `startDateTime` and `endDateTime` bounds.
+    pub(crate) fn matches_url(&self, url: &Url) -> bool {
+        let mut tokenized = false;
+        let mut start = None;
+        let mut end = None;
+        for (k, v) in url.query_pairs() {
+            if k.eq_ignore_ascii_case("$deltatoken") || k.eq_ignore_ascii_case("$skiptoken") {
+                tokenized = true;
+                continue;
+            }
+            let slot = if k.eq_ignore_ascii_case("startDateTime") {
+                &mut start
+            } else if k.eq_ignore_ascii_case("endDateTime") {
+                &mut end
+            } else {
+                continue;
+            };
+            if slot.replace(v.into_owned()).is_some() {
+                return false;
+            }
+        }
+        if tokenized {
+            return true;
+        }
+        let Some(start) = start.and_then(|s| s.parse::<Timestamp>().ok()) else {
+            return false;
+        };
+        let Some(end) = end.and_then(|e| e.parse::<Timestamp>().ok()) else {
+            return false;
+        };
+        start == self.start && end == self.end
     }
 }
 
@@ -468,5 +526,25 @@ mod tests {
             ..utc
         };
         assert!(local.utc().is_none());
+    }
+
+    #[test]
+    fn span_split_enforces_min_slice_duration_with_fractional_seconds() {
+        let too_short = Span {
+            start: "2026-11-20T09:00:00.900Z".parse().unwrap(),
+            end: "2026-11-20T11:00:00.000Z".parse().unwrap(),
+        };
+        assert_eq!(too_short.split(), None);
+
+        let just_enough = Span {
+            start: "2026-11-20T09:00:00.900Z".parse().unwrap(),
+            end: "2026-11-20T11:00:01.000Z".parse().unwrap(),
+        };
+        let (left, right) = just_enough.split().unwrap();
+        assert_eq!(left.end, right.start);
+        assert!(left.end.as_millisecond() - left.start.as_millisecond() >= MIN_SLICE_SECS * 1_000);
+        assert!(
+            right.end.as_millisecond() - right.start.as_millisecond() >= MIN_SLICE_SECS * 1_000
+        );
     }
 }

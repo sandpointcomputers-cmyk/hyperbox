@@ -35,7 +35,7 @@ use serde_json::Value;
 use crate::Graph;
 use crate::api::{self, PAGE_SIZE, Request};
 use crate::error::{self, Asked, Result};
-use crate::event::{Event, MAX_SLICES, Span};
+use crate::event::{Event, MAX_CURSOR_BYTES, MAX_LINK_BYTES, MAX_SLICES, Span};
 use hyperbox_core::contract;
 
 /// Pages of one run before Graph is called broken.
@@ -89,6 +89,9 @@ impl Cursor {
     /// The window and the delta link(s). `None` for a cursor this crate did not make, or whose
     /// link left Graph's root (a stored value is not trusted with the token).
     fn read(&self) -> Option<(Span, Vec<(Span, Url)>)> {
+        if self.0.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
         if let Some(json) = self.0.strip_prefix(&format!("{MULTI_CURSOR_TAG} ")) {
             let stored: StoredCursor = serde_json::from_str(json).ok()?;
             let start: Timestamp = stored.window.0.parse().ok()?;
@@ -97,14 +100,23 @@ impl Cursor {
                 return None;
             }
             let window = Span { start, end };
+            let mut seen_links = HashSet::with_capacity(stored.slices.len());
             let slices: Vec<(Span, Url)> = stored
                 .slices
                 .iter()
                 .map(|(s, e, l)| {
+                    if l.len() > MAX_LINK_BYTES {
+                        return None;
+                    }
                     let s: Timestamp = s.parse().ok()?;
                     let e: Timestamp = e.parse().ok()?;
                     (s < e).then_some(())?;
-                    Some((Span { start: s, end: e }, api::delta_link(l)?))
+                    let span = Span { start: s, end: e };
+                    let url = api::delta_link(l)?;
+                    if !span.matches_url(&url) || !seen_links.insert(url.as_str().to_owned()) {
+                        return None;
+                    }
+                    Some((span, url))
                 })
                 .collect::<Option<_>>()?;
             if slices[0].0.start != window.start
@@ -124,8 +136,15 @@ impl Cursor {
         if start >= end {
             return None;
         }
-        let link = api::delta_link(parts.next()?)?;
+        let link_str = parts.next()?;
+        if link_str.len() > MAX_LINK_BYTES {
+            return None;
+        }
+        let link = api::delta_link(link_str)?;
         let window = Span { start, end };
+        if !window.matches_url(&link) {
+            return None;
+        }
         parts
             .next()
             .is_none()
@@ -329,9 +348,10 @@ impl Run<'_> {
             match self.graph.api.delta_page(&url, &mut self.page_size).await? {
                 Ok(body) => break body,
                 Err(answer) if error::is_find_count_limit(answer.status, &answer.body) => {
-                    if self.coverage == Coverage::Window
-                        && !has_skip_token(&url)
-                        && self.done_deltas.len() + 2 + self.pending_windows.len() <= MAX_SLICES
+                    if self.coverage == Coverage::Delta || has_skip_token(&url) {
+                        return Err(error::find_count_expired());
+                    }
+                    if self.done_deltas.len() + 2 + self.pending_windows.len() <= MAX_SLICES
                         && let Some((left, right)) = slice.split()
                     {
                         self.pending_windows.push_front(right);
@@ -339,14 +359,7 @@ impl Run<'_> {
                         url = self.graph.calendar_delta_url(&self.calendar, left);
                         continue;
                     }
-                    if self.coverage == Coverage::Delta {
-                        return Err(contract::Error::CursorExpired(
-                            "the calendar view passed Microsoft's item limit: sync again from the \
-                             start"
-                                .into(),
-                        ));
-                    }
-                    return Err(self.graph.api.failure(&answer, Asked::Delta).await);
+                    return Err(error::find_count_limit());
                 }
                 Err(answer) => return Err(self.graph.api.failure(&answer, Asked::Delta).await),
             }
@@ -374,10 +387,11 @@ impl Run<'_> {
                 if let Some(next_slice) = next_slice {
                     (Some(next_slice), None)
                 } else {
-                    (
-                        None,
-                        Some(Cursor::from_slices(&self.window, &self.done_deltas)),
-                    )
+                    let cursor = Cursor::from_slices(&self.window, &self.done_deltas);
+                    if cursor.0.len() > MAX_CURSOR_BYTES {
+                        return Err(error::find_count_limit());
+                    }
+                    (None, Some(cursor))
                 }
             }
             _ => return Err(error::unreadable()),
@@ -467,6 +481,9 @@ mod tests {
         let link =
             Url::parse("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=x")
                 .unwrap();
+        let link2 =
+            Url::parse("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=y")
+                .unwrap();
         let whole = window();
         let cursor = Cursor::from_slices(&whole, &[(whole, link.clone())]);
         assert_eq!(cursor.read(), Some((whole, vec![(whole, link.clone())])));
@@ -476,12 +493,34 @@ mod tests {
         assert_eq!(Cursor(format!("{} extra", cursor.0)).read(), None);
 
         let (left, right) = whole.split().unwrap();
-        let multi = Cursor::from_slices(&whole, &[(left, link.clone()), (right, link.clone())]);
+        let multi = Cursor::from_slices(&whole, &[(left, link.clone()), (right, link2.clone())]);
         assert_eq!(
             multi.read(),
-            Some((whole, vec![(left, link.clone()), (right, link)]))
+            Some((whole, vec![(left, link.clone()), (right, link2)]))
         );
         let foreign = Cursor(multi.0.replace("graph.microsoft.com", "graph.example.com"));
         assert_eq!(foreign.read(), None);
+
+        // Duplicate links across distinct slices are rejected.
+        let dup = Cursor::from_slices(&whole, &[(left, link.clone()), (right, link)]);
+        assert_eq!(dup.read(), None);
+
+        // Un-tokenized links with mismatched bounds and oversized cursors are rejected.
+        let bad_bounds = Url::parse(&format!(
+            "https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime={}&endDateTime={}",
+            right.start, right.end
+        ))
+        .unwrap();
+        let bad_right = Url::parse(&format!(
+            "https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime={}&endDateTime={}",
+            left.start, left.end
+        ))
+        .unwrap();
+        assert_eq!(
+            Cursor::from_slices(&whole, &[(left, bad_bounds), (right, bad_right)]).read(),
+            None
+        );
+        let oversized = Cursor(format!("graph2 {}", "a".repeat(MAX_CURSOR_BYTES)));
+        assert_eq!(oversized.read(), None);
     }
 }

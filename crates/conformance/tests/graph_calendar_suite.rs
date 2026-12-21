@@ -10,6 +10,7 @@ use hyperbox_conformance::graph_calendar::{GraphFixture, MAIN};
 use std::time::Duration;
 
 use hyperbox_core::contract::calendar::{CalendarSource, Occurrence};
+use hyperbox_core::contract::store::Store;
 use hyperbox_core::contract::{Blocked, Error};
 use hyperbox_sync::{AccountState, calendar_window};
 use serde_json::Value;
@@ -393,16 +394,40 @@ async fn find_count_limit_splits_the_window_and_syncs_deltas_and_restarts() {
     run.refreshed().await;
     assert_eq!(run.titles(), expected);
 
-    // Interrupted multi-slice snapshot: cut mid-way between slices, restart, and verify completion.
+    // Interrupted multi-slice snapshot: cut AFTER at least one split slice page succeeds and is
+    // checkpointed, assert the saved `graph4` continuation and unchanged published cursor, then
+    // restart and verify final sweep.
+    let before = run.cursor();
     f.expire_cursors();
     f.delete("e05");
     expected.remove("e05");
-    let cut = f.cut_after(2);
+    // Read 0: expired 410 delta; Read 1: full window (500); Read 2: first half (500);
+    // Read 3: first quarter (200, staged as graph4 window continuation); Read 4: held.
+    let cut = f.cut_after(4);
     run.engine().sync_calendar(run.account);
     tokio::time::timeout(Duration::from_secs(10), cut.notified())
         .await
         .expect("cut read did not arrive");
     run.stop().await;
+    let cp = run
+        .store()
+        .calendar_checkpoint(run.account)
+        .unwrap()
+        .expect("split snapshot must checkpoint its graph4 continuation");
+    let cont = cp
+        .continuation
+        .as_ref()
+        .expect("continuation staged after first split slice");
+    assert!(
+        cont.0.starts_with("graph4 ") && cont.0.contains("\"step\":\"window\""),
+        "{}",
+        cont.0
+    );
+    assert_eq!(
+        run.cursor(),
+        before,
+        "cut snapshot keeps previous published cursor"
+    );
     assert!(
         run.titles().contains_key("e05"),
         "cut snapshot publishes nothing"
@@ -410,33 +435,191 @@ async fn find_count_limit_splits_the_window_and_syncs_deltas_and_restarts() {
     run.open().await;
     run.refreshed().await;
     assert_eq!(run.titles(), expected);
+    assert!(run.cursor().is_some() && run.cursor() != before);
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_none(),
+        "completed snapshot clears checkpoint"
+    );
     run.stop().await;
 }
 
 /// A calendar that originally synced with a single-window `graph3` cursor later grows past
-/// `ErrorExceededFindCountLimit`: the next delta recovers automatically by splitting.
+/// `ErrorExceededFindCountLimit` (even with a single new event): the next delta recovers
+/// automatically by splitting.
 #[tokio::test]
 async fn single_window_cursor_splits_when_calendar_grows_past_find_count_limit() {
     let f = GraphFixture::start().await;
     let now = now_ms();
     let window = calendar_window(now).unwrap();
-    let step = (window.end_ms - window.start_ms) / 30;
-    f.put("seed", "Seed", window.start_ms + step);
+    let step = (window.end_ms - window.start_ms) / 14;
+    let mut expected = BTreeMap::new();
+    for n in 0..10 {
+        let uid = format!("g{n:02}");
+        let title = format!("Seed {n:02}");
+        f.put(&uid, &title, window.start_ms + (n as i64 + 1) * step);
+        expected.insert(uid, title);
+    }
     let mut run = Run::start(&f).await;
     run.refreshed().await;
     assert!(run.cursor().unwrap().0.starts_with("graph3 "));
 
-    let mut expected = BTreeMap::from([("seed".into(), "Seed".into())]);
-    for n in 0..24 {
-        let uid = format!("g{n:02}");
-        let title = format!("Grew {n:02}");
-        f.put(&uid, &title, window.start_ms + (n as i64 + 2) * step);
-        expected.insert(uid, title);
-    }
+    // Adding a single event pushes the expanded view past 10 while delta changes == 1.
+    f.put("g10", "Grew 10", window.start_ms + 11 * step);
+    expected.insert("g10".into(), "Grew 10".into());
     f.fake.state().find_count_limit = Some(10);
 
     run.refresh().await;
     assert_eq!(run.titles(), expected);
     assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    run.stop().await;
+}
+
+/// M4: a later slice of an existing `graph4` `Done` cursor grows past `find_count_limit` after
+/// slice 1 already staged -> `CursorExpired` drops staged slice 1 and runs a clean snapshot.
+#[tokio::test]
+async fn later_slice_growth_past_find_count_limit_restarts_cleanly() {
+    let f = GraphFixture::start().await;
+    let now = now_ms();
+    let window = calendar_window(now).unwrap();
+    let mid = window.start_ms + (window.end_ms - window.start_ms) / 2;
+    let mut expected = BTreeMap::new();
+    // 4 events in first half, 4 in second half; limit = 5 splits into 2 slices.
+    for n in 0..4 {
+        let uid = format!("a{n}");
+        f.put(&uid, &uid, window.start_ms + (n + 1) * 30 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    for n in 0..4 {
+        let uid = format!("b{n}");
+        f.put(&uid, &uid, mid + (n + 1) * 30 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    f.fake.state().find_count_limit = Some(5);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    assert_eq!(run.titles(), expected);
+
+    // Edit in slice 1 (so slice 1 stages a delta change), and grow slice 2 past limit 5.
+    f.put("a0", "a0-edited", window.start_ms + 30 * DAY_MS);
+    expected.insert("a0".into(), "a0-edited".into());
+    for n in 4..6 {
+        let uid = format!("b{n}");
+        f.put(&uid, &uid, mid + (n + 1) * 40 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    let reads = f.reads().len();
+    run.refresh().await;
+    let after = &f.reads()[reads..];
+    assert!(
+        after.contains(&Read::Delta) && after.contains(&Read::Snapshot),
+        "later-slice limit must expire cursor and resnapshot: {after:?}"
+    );
+    assert_eq!(run.titles(), expected);
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_none()
+    );
+    run.stop().await;
+}
+
+/// M1: `$skiptoken` hitting `ErrorExceededFindCountLimit` returns `CursorExpired` (restarts once
+/// and succeeds), and an unsplittable later slice returns `Rejected` (clears the staged
+/// checkpoint so subsequent refreshes are never wedged).
+#[tokio::test]
+async fn skiptoken_limit_recovers_and_unsplittable_later_slice_clears_checkpoint() {
+    let f = GraphFixture::start().await;
+    let now = now_ms();
+    let window = calendar_window(now).unwrap();
+    let mid = window.start_ms + (window.end_ms - window.start_ms) / 2;
+    let mut expected = BTreeMap::new();
+    for n in 0..4 {
+        let uid = format!("e{n}");
+        f.put(&uid, &uid, window.start_ms + (n + 1) * 20 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    f.page_size(2);
+    f.fake.state().fail_next_skiptoken_find_count_limit = true;
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert_eq!(run.titles(), expected);
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_none()
+    );
+
+    // Now put 2 events in the same 10-minute slot in the second half and set limit = 1:
+    // the first slice stages cleanly, then the dense slot exhausts MIN_SLICE_SECS -> Rejected,
+    // clearing the checkpoint instead of wedging forever.
+    f.fake.state().max_page = None;
+    f.put("dense1", "Dense 1", mid + 10 * DAY_MS);
+    f.put("dense2", "Dense 2", mid + 10 * DAY_MS + 60_000);
+    f.expire_cursors();
+    f.fake.state().find_count_limit = Some(1);
+
+    run.refresh_to_end().await;
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_none(),
+        "unsplittable later slice must release staged checkpoint"
+    );
+
+    // Once the dense conflict is resolved, the next refresh succeeds cleanly without wedging.
+    f.delete("dense2");
+    f.fake.state().find_count_limit = Some(10);
+    expected.insert("dense1".into(), "Dense 1".into());
+    run.refresh().await;
+    assert_eq!(run.titles(), expected);
+    run.stop().await;
+}
+
+/// M7: in a multi-slice delta where one slice spans multiple `$skiptoken` pages, an event seen
+/// live on page 1 of a slice and `@removed` on page 2 of the SAME slice is removed (not dropped
+/// as an earlier-slice live id).
+#[tokio::test]
+async fn same_slice_later_page_removal_wins_in_multi_slice_delta() {
+    let f = GraphFixture::start().await;
+    let now = now_ms();
+    let window = calendar_window(now).unwrap();
+    let mid = window.start_ms + (window.end_ms - window.start_ms) / 2;
+    let mut expected = BTreeMap::new();
+    for n in 0..4 {
+        let uid = format!("a{n}");
+        f.put(&uid, &uid, window.start_ms + (n + 1) * 30 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    for n in 0..4 {
+        let uid = format!("b{n}");
+        f.put(&uid, &uid, mid + (n + 1) * 30 * DAY_MS);
+        expected.insert(uid.clone(), uid);
+    }
+    f.fake.state().find_count_limit = Some(5);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+
+    // Slice 1 delta has live `a0` on page 1 and `@removed` `a0` on page 2 (same slice!).
+    f.page_size(1);
+    f.put("a0", "a0-temp", window.start_ms + 30 * DAY_MS);
+    f.fake
+        .state()
+        .next_delta_extra
+        .push(serde_json::json!({ "id": "a0", "@removed": { "reason": "deleted" } }));
+    expected.remove("a0");
+
+    run.refresh().await;
+    assert_eq!(run.titles(), expected);
     run.stop().await;
 }
