@@ -1156,6 +1156,11 @@ pub(crate) struct Memo {
     /// The occurrences and exceptions of converted series that this process read: by id,
     /// their series and RECURRENCE-ID, for an `@removed` that names only the id.
     members: HashMap<String, (String, String)>,
+    /// Current Graph id of each converted `(series_uid, rid)` member read in this process:
+    /// persists across `clear_round()` and clears in `forget()`. Used to detect cross-round
+    /// `@removed(old_id)` notifications after an occurrence moved across a slice boundary under a
+    /// replacement Graph id.
+    member_ids: HashMap<(String, String), String>,
     /// `members` holds every one in this window: a `Window` snapshot that began in this
     /// process ended.
     complete: Option<Span>,
@@ -1191,9 +1196,9 @@ pub(crate) struct Memo {
     /// the round is aborted or abandoned before `!more`, `clear_round` invalidates `complete` so
     /// replaying the old cursor resnapshots safely.
     round_removed_any: bool,
-    /// Proven multi-slice partition from the last completed round for this window: reused once on
-    /// an in-process `CursorExpired` re-snapshot to avoid repeating `ErrorExceededFindCountLimit`
-    /// 500s.
+    /// Proven multi-slice partition from the last completed round for this window: reused on
+    /// same-window re-snapshots (`cursor == None`) until restart or window shift to avoid
+    /// repeating `ErrorExceededFindCountLimit` 500s.
     last_slices: Option<(Span, Vec<Span>)>,
 }
 
@@ -1238,9 +1243,13 @@ impl Memo {
     }
 
     fn remember(&mut self, id: String, series: String, rid: String) {
-        if self.members.len() >= MAX_MEMBERS {
+        let key = (series.clone(), rid.clone());
+        if (self.members.len() >= MAX_MEMBERS && !self.members.contains_key(&id))
+            || (self.member_ids.len() >= MAX_MEMBERS && !self.member_ids.contains_key(&key))
+        {
             self.forget();
         }
+        self.member_ids.insert(key, id.clone());
         self.members.insert(id, (series, rid));
     }
 
@@ -1265,9 +1274,10 @@ impl Memo {
         }
     }
 
-    /// Clears per-round state between page sets. If the previous round removed entries from
-    /// `members` or `spans` without completing (`!more`), invalidates `complete` so replaying the
-    /// old cursor triggers a clean `Window` snapshot.
+    /// Clears per-round state between page sets (`members` and `member_ids` persist across
+    /// rounds). If the previous round removed entries from `members` or `spans` without
+    /// completing (`!more`), invalidates `complete` so replaying the old cursor triggers a clean
+    /// `Window` snapshot.
     fn clear_round(&mut self) {
         self.masters.clear();
         self.delta_slice = None;
@@ -1287,6 +1297,7 @@ impl Memo {
     /// make it so.
     fn forget(&mut self) {
         self.members.clear();
+        self.member_ids.clear();
         self.unconverted.clear();
         self.keys.clear();
         self.ids.clear();
@@ -1578,6 +1589,11 @@ fn check_page_conflicts(
                                 "the calendar sync needs a fresh window snapshot".into(),
                             ));
                         }
+                        if memo.member_ids.get(&key).is_some_and(|cur| cur != id) {
+                            return Err(Error::CursorExpired(
+                                "the calendar sync needs a fresh window snapshot".into(),
+                            ));
+                        }
                         if let Some(live_id) = memo.delta_live_members.get(&key)
                             && (live_id != id || !in_curr_slice_live(id))
                         {
@@ -1670,10 +1686,17 @@ fn assemble_page(
                     if coverage == Coverage::Delta {
                         memo.round_removed_any = true;
                     }
+                    let member_key = (series.clone(), rid.clone());
+                    if memo
+                        .member_ids
+                        .get(&member_key)
+                        .is_some_and(|cur| cur == &id)
+                    {
+                        memo.member_ids.remove(&member_key);
+                    }
                     let graph_series = memo.id_of(&series).unwrap_or_else(|| series.clone());
                     if !memo.series_removed.contains(&graph_series) {
                         if coverage == Coverage::Delta {
-                            let member_key = (series.clone(), rid.clone());
                             memo.delta_live_members.remove(&member_key);
                             memo.delta_removed_members.insert(member_key);
                         }
@@ -1755,6 +1778,7 @@ fn assemble_page(
             let key = memo.key_of(series);
             memo.delta_removed_members.retain(|(uid, _)| uid != &key);
             memo.delta_live_members.retain(|(uid, _), _| uid != &key);
+            memo.member_ids.retain(|(uid, _), _| uid != &key);
             page.removed
                 .retain(|k| k.uid != key || k.recurrence_id.is_none());
             page.removed.push(series_key(&key));
@@ -2950,6 +2974,83 @@ mod tests {
         let err = check_page_conflicts(&raw_exc_then_rem, &memo, &mapped, Coverage::Delta, left)
             .unwrap_err();
         assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+    }
+
+    /// Persistent `Memo::member_ids` survives `clear_round()` so a delayed `@removed(old_id)`
+    /// arriving in a later delta round after `new_id` already replaced `(series, rid)` still
+    /// expires the cursor instead of tombstoning the live member, while cancelling `new_id`
+    /// itself is allowed and clears `member_ids`.
+    #[test]
+    fn cross_round_replaced_id_removal_expires_cursor_and_current_id_cancels() {
+        let whole = window();
+        let (left, _right) = whole.split().unwrap();
+        let mapped = fetched(weekly_master("s1"));
+        let key = ("s1".to_owned(), "20261127T090000Z".to_owned());
+
+        // Round 0: `s1-o1-old` lived in Slice A.
+        let mut memo = Memo::default();
+        memo.remember("s1-o1-old".into(), "s1".into(), "20261127T090000Z".into());
+        assert_eq!(
+            memo.member_ids.get(&key).map(String::as_str),
+            Some("s1-o1-old")
+        );
+
+        // Round 1: Slice B receives live Exception under replacement id `s1-o1-new`, then Round 1
+        // finishes and clears round-scoped conflict sets.
+        assembled(
+            json!({
+                "value": [member("s1-o1-new", "exception", "2026-11-27T09:00:00Z")],
+                "@odata.deltaLink": DELTA2
+            }),
+            &mut memo,
+            &mapped,
+        );
+        memo.clear_round();
+        assert!(memo.delta_live_members.is_empty());
+        assert_eq!(
+            memo.member_ids.get(&key).map(String::as_str),
+            Some("s1-o1-new")
+        );
+
+        // Round 2: Slice A delivers delayed `@removed(s1-o1-old)` -> must expire cursor.
+        let raw_old = parse_page(&json!({
+            "value": [{ "id": "s1-o1-old", "@removed": { "reason": "deleted" } }],
+            "@odata.deltaLink": DELTA
+        }))
+        .unwrap();
+        let err = check_page_conflicts(&raw_old, &memo, &[], Coverage::Delta, left).unwrap_err();
+        assert!(matches!(err, Error::CursorExpired(_)), "{err:?}");
+
+        // Cancelling the current id `s1-o1-new` is allowed and removes it from `member_ids`.
+        let raw_cur = parse_page(&json!({
+            "value": [{ "id": "s1-o1-new", "@removed": { "reason": "deleted" } }],
+            "@odata.deltaLink": DELTA
+        }))
+        .unwrap();
+        assert!(check_page_conflicts(&raw_cur, &memo, &[], Coverage::Delta, left).is_ok());
+        let removed = assemble(raw_cur, &mut memo, &[]);
+        assert!(removed.removed.contains(&ItemKey {
+            uid: "s1".into(),
+            recurrence_id: Some("20261127T090000Z".into()),
+        }));
+        assert!(!memo.member_ids.contains_key(&key));
+
+        // Whole-series `Master::Gone` leaves and `forget()` both clear `member_ids`.
+        memo.remember("s1-o2".into(), "s1".into(), "20261204T090000Z".into());
+        memo.remember("s1-o3".into(), "s1".into(), "20261211T090000Z".into());
+        assembled(
+            json!({
+                "value": [{ "id": "s1-o2", "@removed": { "reason": "deleted" } }],
+                "@odata.deltaLink": DELTA
+            }),
+            &mut memo,
+            &[("s1".into(), Master::Gone)],
+        );
+        assert!(memo.member_ids.is_empty());
+
+        memo.remember("s2-o1".into(), "s2".into(), "20261127T090000Z".into());
+        memo.forget();
+        assert!(memo.member_ids.is_empty());
     }
 
     /// R2-5: `Memo::forget()` clears `series_removed` and `removed_masters`, and `clear_round()`

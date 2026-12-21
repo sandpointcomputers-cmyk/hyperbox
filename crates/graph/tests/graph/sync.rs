@@ -813,11 +813,12 @@ async fn multi_slice_oversized_delta_link_is_rejected_while_single_window_keeps_
 
 /// Speedups 1 & 2:
 /// - Uniform pre-splitting cuts wasted `ErrorExceededFindCountLimit` 500s from `N - 1` to
-///   `log2(N)` in both `Graph::changes` (`sync.rs`) and `CalendarSource::changes` (`source.rs`).
+///   `log2(N)` (up to the 16-slice pre-split cap) in both `Graph::changes` (`sync.rs`) and
+///   `CalendarSource::changes` (`source.rs`).
 /// - Coalescing empty finished slices in multi-slice `Delta` returns one `CalendarPage` (`more =
 ///   false`) for an entire idle K-slice calendar instead of K intermediate checkpoint pages.
-/// - Reusing proven slice spans in `Memo::last_slices` on an in-process `CursorExpired`
-///   re-snapshot (`cursor = None` for the same window) avoids repeating 500s.
+/// - Reusing proven slice spans in `Memo::last_slices` on same-window re-snapshots
+///   (`cursor = None`) avoids repeating 500s.
 #[tokio::test]
 async fn uniform_presplit_idle_delta_coalescing_and_last_slices_reuse() {
     use hyperbox_core::contract::calendar::{CalendarRange, CalendarSource};

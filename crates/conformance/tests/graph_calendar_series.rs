@@ -1383,3 +1383,131 @@ async fn oversized_multi_slice_delta_link_rejects_and_abandoned_round_replays_cl
     same(&week(&run), &graphs_instances(&f));
     run.stop().await;
 }
+
+/// In a 2-slice `graph4` calendar, if Slice A finishes Round 1 (`dA1`) and Slice B pauses
+/// on a transient `503` (same process), then an occurrence moves from Slice A into Slice B
+/// under a replacement Graph id before Slice B retries and completes Round 1 (`dB1`), Round 2's
+/// delayed `@removed(old_id)` from Slice A must hit `Memo::member_ids` and return
+/// `CursorExpired` -> fresh `Window` snapshot instead of permanently tombstoning the live
+/// exception. Subsequent cancellation of `new_id` must still remove it cleanly.
+#[tokio::test]
+async fn cross_round_replaced_id_move_from_slice_a_to_slice_b_preserves_live_exception() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily standup",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    let early_ms = from
+        .checked_add(10.days())
+        .unwrap()
+        .to_datetime(Time::new(11, 0, 0, 0).unwrap())
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_millisecond();
+    f.put("early-touch", "Early Touch", early_ms);
+    // Split into 2 slices (Slice A and Slice B).
+    f.fake.state().find_count_limit = Some(700);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    same(&week(&run), &graphs_instances(&f));
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+
+    // Round 1, part 1: Slice A sees an edit (staging `Step::Delta` with `dA1`), then Slice B
+    // fails transiently with 503 in the same process.
+    f.put("early-touch", "Early Touch (r1)", early_ms);
+    f.fake.state().fail = Some((1, 1));
+    let state = run.refresh_to_end().await;
+    assert!(
+        matches!(state, AccountState::Offline(Error::Server { .. })),
+        "{state:?}"
+    );
+    assert!(
+        run.store()
+            .calendar_checkpoint(run.account)
+            .unwrap()
+            .is_some(),
+        "transient 503 on Slice B keeps staged continuation at dA1"
+    );
+
+    // Between `dA1` and `dB1`: move a Slice A occurrence into Slice B under a replacement Graph
+    // id while deleting the old Graph id.
+    let slice_a_id = ids[25].clone();
+    let late_sample = f.fake.event(&ids[ids.len() - 120]).unwrap();
+    let new_id = format!("{slice_a_id}-cross-round-b");
+    let mut moved = f.fake.event(&slice_a_id).unwrap();
+    moved["id"] = new_id.clone().into();
+    moved["type"] = "exception".into();
+    moved["subject"] = "Daily standup (cross-round B)".into();
+    moved["start"] = late_sample["start"].clone();
+    moved["end"] = late_sample["end"].clone();
+    f.fake.put(MAIN, moved);
+    f.fake.delete(&slice_a_id);
+
+    // Round 1, part 2 (retry): Slice B completes (`dB1`), sees live `new_id`, clears round sets,
+    // and publishes `(dA1, dB1)`.
+    run.refresh().await;
+    let shown = week(&run);
+    assert!(
+        shown
+            .iter()
+            .any(|(t, _, _)| t == "Daily standup (cross-round B)"),
+        "live exception must be visible after Round 1 finishes"
+    );
+    same(&shown, &graphs_instances(&f));
+
+    // Round 2: Slice A (`dA1 -> dA2`) delivers delayed `@removed(old_id)`. Persistent
+    // `Memo::member_ids` must expire the cursor and run a clean snapshot instead of tombstoning
+    // the live exception.
+    let reads = f.reads().len();
+    run.refresh().await;
+    assert!(
+        f.reads()[reads..].contains(&Read::Snapshot),
+        "delayed cross-round @removed(old_id) must expire cursor and resnapshot: {:?}",
+        &f.reads()[reads..]
+    );
+    let shown = week(&run);
+    assert!(
+        shown
+            .iter()
+            .any(|(t, _, _)| t == "Daily standup (cross-round B)"),
+        "live exception must survive Round 2 delayed @removed(old_id)"
+    );
+    same(&shown, &graphs_instances(&f));
+
+    // Idle Round 3 keeps parity.
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+
+    // Cancelling the replacement id `new_id` still removes the occurrence cleanly.
+    f.fake.delete(&new_id);
+    run.refresh().await;
+    let shown = week(&run);
+    assert!(
+        !shown
+            .iter()
+            .any(|(t, _, _)| t == "Daily standup (cross-round B)"),
+        "deleting replacement id new_id must remove the exception"
+    );
+    same(&shown, &graphs_instances(&f));
+    run.stop().await;
+}

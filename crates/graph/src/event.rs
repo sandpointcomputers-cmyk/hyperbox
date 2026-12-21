@@ -156,8 +156,8 @@ impl DateTimeTimeZone {
 /// answers `ErrorExceededFindCountLimit` (1 hour).
 pub(crate) const MIN_SLICE_SECS: i64 = 3_600;
 /// Maximum total slices allowed when pre-splitting larger queued slices alongside a failing slice
-/// on `ErrorExceededFindCountLimit`. Keeps uniform calendars at `log2(N)` 500s without exploding
-/// slice count on localized spikes.
+/// on `ErrorExceededFindCountLimit`. Keeps uniform calendars at `log2(N)` 500s up to the 16-slice
+/// pre-split cap without exploding slice count on localized spikes.
 pub(crate) const PRESPLIT_SLICES: usize = 16;
 /// Most slices one cursor may carry, so a stored cursor cannot ask for unbounded work.
 pub(crate) const MAX_SLICES: usize = 256;
