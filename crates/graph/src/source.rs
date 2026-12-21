@@ -45,7 +45,7 @@
 //! - A page Graph does not answer is an error (`Server`, `Offline`, …), never an empty page:
 //!   an outage never looks like an empty calendar.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
@@ -59,11 +59,12 @@ use hyperbox_core::contract::{self, BoxFuture};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{self, PAGE_SIZE};
 use crate::error::{self, Asked, Blocked, Error, Result};
-use crate::event::{Event, EventType, Span};
+use crate::event::{Event, EventType, MAX_SLICES, Span};
 use crate::{Calendar, Graph};
 use crate::{put, recurrence};
 
@@ -72,6 +73,9 @@ const POLL: Duration = Duration::from_secs(120);
 /// `graph3`: an older cursor keyed series by their instances, so its first read is a
 /// `Window` snapshot whose sweep removes them.
 const CURSOR_TAG: &str = "graph3";
+/// `graph4`: a multi-slice cursor written only when Exchange Online returned
+/// `ErrorExceededFindCountLimit` and the window was split into narrower slices.
+const MULTI_CURSOR_TAG: &str = "graph4";
 /// At most this many occurrences are kept in memory; past it the memory starts again empty.
 const MAX_MEMBERS: usize = 100_000;
 /// Hosts of Outlook's own pages for an event (`webLink`).
@@ -215,36 +219,148 @@ impl Step {
     }
 }
 
+/// Remaining slices in a multi-slice page set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestSlices {
+    None,
+    Window(Vec<Span>),
+    Delta(Vec<(Span, Url)>),
+}
+
+/// One whole-window link (`graph3`), or several contiguous slices (`graph4`) when Exchange Online
+/// refused the whole window with `ErrorExceededFindCountLimit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Slices {
+    Single {
+        step: Step,
+        link: Url,
+    },
+    Multi {
+        step: Step,
+        done: Vec<(Span, Url)>,
+        current: Option<(Span, Url)>,
+        rest: RestSlices,
+    },
+}
+
 /// The engine's cursor of the primary calendar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Position {
     window: Span,
-    step: Step,
     /// A converted series was read since the last fresh `Window` snapshot.
     series: bool,
-    link: Url,
+    slices: Slices,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredMulti {
+    window: (String, String),
+    step: String,
+    series: bool,
+    done: Vec<(String, String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<(String, String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rest_window: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rest_delta: Vec<(String, String, String)>,
+}
+
+fn parse_span(start: &str, end: &str) -> Option<Span> {
+    let start: Timestamp = start.parse().ok()?;
+    let end: Timestamp = end.parse().ok()?;
+    (start < end).then_some(Span { start, end })
+}
+
+fn parse_slice_link(start: &str, end: &str, link: &str) -> Option<(Span, Url)> {
+    Some((parse_span(start, end)?, api::delta_link(link)?))
+}
+
+fn encode_span(span: Span) -> (String, String) {
+    (span.start.to_string(), span.end.to_string())
+}
+
+fn encode_slice_link(span: Span, link: &Url) -> (String, String, String) {
+    (
+        span.start.to_string(),
+        span.end.to_string(),
+        link.to_string(),
+    )
+}
+
+/// Checks that `spans` partition `window` contiguously with at least two and at most `MAX_SLICES`
+/// slices.
+fn contiguous_slices(window: Span, spans: &[Span]) -> bool {
+    if spans.len() < 2 || spans.len() > MAX_SLICES {
+        return false;
+    }
+    if spans[0].start != window.start || spans[spans.len() - 1].end != window.end {
+        return false;
+    }
+    spans.windows(2).all(|pair| pair[0].end == pair[1].start)
 }
 
 impl Position {
     fn encode(&self) -> CalendarCursor {
-        let Span { start, end } = self.window;
-        CalendarCursor(format!(
-            "{CURSOR_TAG} {start} {end} {} {} {}",
-            self.step.name(),
-            u8::from(self.series),
-            self.link
-        ))
+        match &self.slices {
+            Slices::Single { step, link } => {
+                let Span { start, end } = self.window;
+                CalendarCursor(format!(
+                    "{CURSOR_TAG} {start} {end} {} {} {link}",
+                    step.name(),
+                    u8::from(self.series),
+                ))
+            }
+            Slices::Multi {
+                step,
+                done,
+                current,
+                rest,
+            } => {
+                let (rest_window, rest_delta) = match rest {
+                    RestSlices::None => (Vec::new(), Vec::new()),
+                    RestSlices::Window(spans) => {
+                        (spans.iter().copied().map(encode_span).collect(), Vec::new())
+                    }
+                    RestSlices::Delta(items) => (
+                        Vec::new(),
+                        items
+                            .iter()
+                            .map(|(span, link)| encode_slice_link(*span, link))
+                            .collect(),
+                    ),
+                };
+                let stored = StoredMulti {
+                    window: encode_span(self.window),
+                    step: step.name().to_owned(),
+                    series: self.series,
+                    done: done
+                        .iter()
+                        .map(|(span, link)| encode_slice_link(*span, link))
+                        .collect(),
+                    current: current
+                        .as_ref()
+                        .map(|(span, link)| encode_slice_link(*span, link)),
+                    rest_window,
+                    rest_delta,
+                };
+                let json = serde_json::to_string(&stored).expect("multi cursor serializes");
+                CalendarCursor(format!("{MULTI_CURSOR_TAG} {json}"))
+            }
+        }
     }
 
     /// `None` for a cursor of another build or backend, and for a link off Graph's root: a
     /// stored value is not trusted with the token.
     fn decode(cursor: &CalendarCursor) -> Option<Self> {
+        if let Some(json) = cursor.0.strip_prefix(&format!("{MULTI_CURSOR_TAG} ")) {
+            return Self::decode_multi(json);
+        }
         let mut parts = cursor.0.split(' ');
         if parts.next()? != CURSOR_TAG {
             return None;
         }
-        let start = parts.next()?.parse().ok()?;
-        let end = parts.next()?.parse().ok()?;
+        let window = parse_span(parts.next()?, parts.next()?)?;
         let step = Step::named(parts.next()?)?;
         let series = match parts.next()? {
             "0" => false,
@@ -253,12 +369,92 @@ impl Position {
         };
         let link = api::delta_link(parts.next()?)?;
         parts.next().is_none().then_some(Self {
-            window: Span { start, end },
-            step,
+            window,
             series,
-            link,
+            slices: Slices::Single { step, link },
         })
     }
+
+    fn decode_multi(json: &str) -> Option<Self> {
+        let stored: StoredMulti = serde_json::from_str(json).ok()?;
+        let window = parse_span(&stored.window.0, &stored.window.1)?;
+        let step = Step::named(&stored.step)?;
+        if stored.done.len() > MAX_SLICES
+            || stored.rest_window.len() > MAX_SLICES
+            || stored.rest_delta.len() > MAX_SLICES
+        {
+            return None;
+        }
+        let done: Vec<(Span, Url)> = stored
+            .done
+            .iter()
+            .map(|(s, e, l)| parse_slice_link(s, e, l))
+            .collect::<Option<_>>()?;
+        let current = match &stored.current {
+            Some((s, e, l)) => Some(parse_slice_link(s, e, l)?),
+            None => None,
+        };
+        let rest = match step {
+            Step::Done => {
+                if current.is_some()
+                    || !stored.rest_window.is_empty()
+                    || !stored.rest_delta.is_empty()
+                {
+                    return None;
+                }
+                RestSlices::None
+            }
+            Step::Window => {
+                if current.is_none() || !stored.rest_delta.is_empty() {
+                    return None;
+                }
+                let spans: Vec<Span> = stored
+                    .rest_window
+                    .iter()
+                    .map(|(s, e)| parse_span(s, e))
+                    .collect::<Option<_>>()?;
+                RestSlices::Window(spans)
+            }
+            Step::Delta => {
+                if current.is_none() || !stored.rest_window.is_empty() {
+                    return None;
+                }
+                let deltas: Vec<(Span, Url)> = stored
+                    .rest_delta
+                    .iter()
+                    .map(|(s, e, l)| parse_slice_link(s, e, l))
+                    .collect::<Option<_>>()?;
+                RestSlices::Delta(deltas)
+            }
+        };
+        let mut all_spans: Vec<Span> = done.iter().map(|(s, _)| *s).collect();
+        if let Some((span, _)) = &current {
+            all_spans.push(*span);
+        }
+        match &rest {
+            RestSlices::None => {}
+            RestSlices::Window(spans) => all_spans.extend(spans.iter().copied()),
+            RestSlices::Delta(deltas) => all_spans.extend(deltas.iter().map(|(s, _)| *s)),
+        }
+        if !contiguous_slices(window, &all_spans) {
+            return None;
+        }
+        Some(Self {
+            window,
+            series: stored.series,
+            slices: Slices::Multi {
+                step,
+                done,
+                current,
+                rest,
+            },
+        })
+    }
+}
+
+fn has_skip_token(url: &Url) -> bool {
+    url.query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("$skiptoken"))
 }
 
 /// The engine's window as UTC instants.
@@ -311,45 +507,287 @@ impl Graph {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn delta_url(&self, span: Span) -> Url {
+        let mut url = self.api.url(&["me", "calendarView", "delta"]);
+        url.query_pairs_mut()
+            .append_pair("startDateTime", &span.start.to_string())
+            .append_pair("endDateTime", &span.end.to_string());
+        url
+    }
+
     async fn read(
         &self,
         window: &CalendarRange,
         cursor: Option<&CalendarCursor>,
     ) -> Result<CalendarPage> {
+        enum Mode {
+            Window {
+                done: Vec<(Span, Url)>,
+                current: Span,
+                url: Url,
+                rest: VecDeque<Span>,
+                series: bool,
+            },
+            Delta {
+                starting: bool,
+                done: Vec<(Span, Url)>,
+                current: Span,
+                url: Url,
+                rest: VecDeque<(Span, Url)>,
+                series: bool,
+            },
+        }
+
         let window = span(window)?;
-        let mut at = cursor
+        let decoded = cursor
             .and_then(Position::decode)
             .filter(|at| at.window == window);
-        loop {
-            let (coverage, url, series) = match &at {
-                Some(at) if at.step == Step::Window => {
-                    (Coverage::Window, at.link.clone(), at.series)
+        let mut mode = match decoded {
+            None => {
+                *self.memo() = Memo {
+                    filling: Some(window),
+                    ..Memo::default()
+                };
+                Mode::Window {
+                    done: Vec::new(),
+                    current: window,
+                    url: self.delta_url(window),
+                    rest: VecDeque::new(),
+                    series: false,
                 }
-                Some(at) => (Coverage::Delta, at.link.clone(), at.series),
-                None => {
-                    let mut url = self.api.url(&["me", "calendarView", "delta"]);
-                    url.query_pairs_mut()
-                        .append_pair("startDateTime", &window.start.to_string())
-                        .append_pair("endDateTime", &window.end.to_string());
-                    (Coverage::Window, url, false)
-                }
-            };
-            match &at {
-                None => {
-                    *self.memo() = Memo {
-                        filling: Some(window),
-                        ..Memo::default()
+            }
+            Some(Position {
+                series,
+                slices: Slices::Single { step, link },
+                ..
+            }) => match step {
+                Step::Window => Mode::Window {
+                    done: Vec::new(),
+                    current: window,
+                    url: link,
+                    rest: VecDeque::new(),
+                    series,
+                },
+                Step::Delta => Mode::Delta {
+                    starting: false,
+                    done: Vec::new(),
+                    current: window,
+                    url: link,
+                    rest: VecDeque::new(),
+                    series,
+                },
+                Step::Done => {
+                    let mut memo = self.memo();
+                    memo.masters.clear();
+                    memo.delta_live.clear();
+                    Mode::Delta {
+                        starting: true,
+                        done: Vec::new(),
+                        current: window,
+                        url: link,
+                        rest: VecDeque::new(),
+                        series,
                     }
                 }
-                Some(at) if at.step == Step::Done => self.memo().masters.clear(),
-                Some(_) => {}
-            }
+            },
+            Some(Position {
+                series,
+                slices:
+                    Slices::Multi {
+                        step,
+                        done,
+                        current,
+                        rest,
+                    },
+                ..
+            }) => match (step, current, rest) {
+                (Step::Window, Some((cur, link)), RestSlices::Window(rest)) => Mode::Window {
+                    done,
+                    current: cur,
+                    url: link,
+                    rest: rest.into(),
+                    series,
+                },
+                (Step::Delta, Some((cur, link)), RestSlices::Delta(rest)) => Mode::Delta {
+                    starting: false,
+                    done,
+                    current: cur,
+                    url: link,
+                    rest: rest.into(),
+                    series,
+                },
+                (Step::Done, None, RestSlices::None) => {
+                    let mut memo = self.memo();
+                    memo.masters.clear();
+                    memo.delta_live.clear();
+                    let mut queue: VecDeque<(Span, Url)> = done.into();
+                    let (cur, link) = queue.pop_front().expect("multi cursor has >= 2 slices");
+                    Mode::Delta {
+                        starting: true,
+                        done: Vec::new(),
+                        current: cur,
+                        url: link,
+                        rest: queue,
+                        series,
+                    }
+                }
+                _ => unreachable!("Position::decode_multi validates step invariants"),
+            },
+        };
+
+        loop {
+            let url = match &mode {
+                Mode::Window { url, .. } | Mode::Delta { url, .. } => url.clone(),
+            };
             let mut page_size = PAGE_SIZE;
-            let body = self.api.delta_body(&url, &mut page_size).await?;
-            let raw = parse_page(&body)?;
-            if coverage == Coverage::Delta && series && !self.memo().knows_removals(&window, &raw) {
-                at = None;
-                continue;
+            let body = match self.api.delta_page(&url, &mut page_size).await? {
+                Ok(body) => body,
+                Err(answer) if error::is_find_count_limit(answer.status, &answer.body) => {
+                    match &mut mode {
+                        Mode::Window {
+                            done,
+                            current,
+                            url,
+                            rest,
+                            ..
+                        } if !has_skip_token(url) && done.len() + 2 + rest.len() <= MAX_SLICES => {
+                            let Some((left, right)) = current.split() else {
+                                return Err(self.api.failure(&answer, Asked::Delta).await);
+                            };
+                            rest.push_front(right);
+                            *current = left;
+                            *url = self.delta_url(left);
+                            continue;
+                        }
+                        Mode::Delta {
+                            starting: true,
+                            current,
+                            rest,
+                            ..
+                        } if 2 + rest.len() <= MAX_SLICES => {
+                            let Some((left, right)) = current.split() else {
+                                return Err(self.api.failure(&answer, Asked::Delta).await);
+                            };
+                            *self.memo() = Memo {
+                                filling: Some(window),
+                                ..Memo::default()
+                            };
+                            let mut pending = VecDeque::with_capacity(rest.len() + 1);
+                            pending.push_back(right);
+                            pending.extend(rest.iter().map(|(span, _)| *span));
+                            mode = Mode::Window {
+                                done: Vec::new(),
+                                current: left,
+                                url: self.delta_url(left),
+                                rest: pending,
+                                series: false,
+                            };
+                            continue;
+                        }
+                        Mode::Delta {
+                            starting: false, ..
+                        } => {
+                            return Err(Error::CursorExpired(
+                                "the calendar view passed Microsoft's item limit: sync again from \
+                                 the start"
+                                    .into(),
+                            ));
+                        }
+                        _ => return Err(self.api.failure(&answer, Asked::Delta).await),
+                    }
+                }
+                Err(answer) => return Err(self.api.failure(&answer, Asked::Delta).await),
+            };
+            let mut raw = parse_page(&body)?;
+            let (coverage, current_slice, multi, series) = match &mode {
+                Mode::Window {
+                    done,
+                    current,
+                    rest,
+                    series,
+                    ..
+                } => (
+                    Coverage::Window,
+                    *current,
+                    !done.is_empty() || !rest.is_empty(),
+                    *series,
+                ),
+                Mode::Delta {
+                    starting,
+                    done,
+                    current,
+                    rest,
+                    series,
+                    ..
+                } => {
+                    let multi = !done.is_empty() || !rest.is_empty();
+                    let unknown_removal = if multi {
+                        raw.has_removed() && self.memo().complete != Some(window)
+                    } else {
+                        *series && !self.memo().knows_removals(&window, &raw)
+                    };
+                    if unknown_removal {
+                        if *starting {
+                            *self.memo() = Memo {
+                                filling: Some(window),
+                                ..Memo::default()
+                            };
+                            let pending: VecDeque<Span> =
+                                rest.iter().map(|(span, _)| *span).collect();
+                            mode = Mode::Window {
+                                done: Vec::new(),
+                                current: *current,
+                                url: self.delta_url(*current),
+                                rest: pending,
+                                series: false,
+                            };
+                            continue;
+                        }
+                        return Err(Error::CursorExpired(
+                            "the calendar sync needs a fresh window snapshot".into(),
+                        ));
+                    }
+                    (Coverage::Delta, *current, multi, *series)
+                }
+            };
+            if multi {
+                let mut memo = self.memo();
+                if coverage == Coverage::Delta {
+                    raw.said.retain(|(id, said)| match said {
+                        Said::Live(event) => {
+                            memo.delta_live.insert(id.clone());
+                            if let Some(span) = event.span() {
+                                memo.remember_span(id, span);
+                            }
+                            true
+                        }
+                        Said::Removed => {
+                            if memo.delta_live.contains(id) {
+                                return false;
+                            }
+                            if let Some(span) = memo.spans.get(id)
+                                && !span.overlaps(&current_slice)
+                            {
+                                return false;
+                            }
+                            memo.spans.remove(id);
+                            true
+                        }
+                    });
+                } else {
+                    for (id, said) in &raw.said {
+                        match said {
+                            Said::Live(event) => {
+                                if let Some(span) = event.span() {
+                                    memo.remember_span(id, span);
+                                }
+                            }
+                            Said::Removed => {
+                                memo.spans.remove(id);
+                            }
+                        }
+                    }
+                }
             }
             let wanted: BTreeSet<String> = {
                 let memo = self.memo();
@@ -371,34 +809,139 @@ impl Graph {
                 }
             }
             let mut memo = self.memo();
-            let page = assemble(raw, &mut memo, &fetched);
+            let mut page = assemble(raw, &mut memo, &fetched);
             let series = series
                 || !memo.keys.is_empty()
                 || memo
                     .masters
                     .values()
                     .any(|master| matches!(master, Master::Mapped(_)));
-            if !page.more && coverage == Coverage::Window && memo.filling == Some(window) {
+            let link = page.link;
+            let (more, slices) = match mode {
+                Mode::Window {
+                    mut done,
+                    current,
+                    mut rest,
+                    ..
+                } => {
+                    if page.more {
+                        let slices = if !done.is_empty() || !rest.is_empty() {
+                            Slices::Multi {
+                                step: Step::Window,
+                                done,
+                                current: Some((current, link)),
+                                rest: RestSlices::Window(rest.into()),
+                            }
+                        } else {
+                            Slices::Single {
+                                step: Step::Window,
+                                link,
+                            }
+                        };
+                        (true, slices)
+                    } else {
+                        done.push((current, link));
+                        if let Some(next) = rest.pop_front() {
+                            let next_url = self.delta_url(next);
+                            (
+                                true,
+                                Slices::Multi {
+                                    step: Step::Window,
+                                    done,
+                                    current: Some((next, next_url)),
+                                    rest: RestSlices::Window(rest.into()),
+                                },
+                            )
+                        } else if done.len() == 1 {
+                            (
+                                false,
+                                Slices::Single {
+                                    step: Step::Done,
+                                    link: done.pop().unwrap().1,
+                                },
+                            )
+                        } else {
+                            (
+                                false,
+                                Slices::Multi {
+                                    step: Step::Done,
+                                    done,
+                                    current: None,
+                                    rest: RestSlices::None,
+                                },
+                            )
+                        }
+                    }
+                }
+                Mode::Delta {
+                    mut done,
+                    current,
+                    mut rest,
+                    ..
+                } => {
+                    if page.more {
+                        let slices = if !done.is_empty() || !rest.is_empty() {
+                            Slices::Multi {
+                                step: Step::Delta,
+                                done,
+                                current: Some((current, link)),
+                                rest: RestSlices::Delta(rest.into()),
+                            }
+                        } else {
+                            Slices::Single {
+                                step: Step::Delta,
+                                link,
+                            }
+                        };
+                        (true, slices)
+                    } else {
+                        done.push((current, link));
+                        if let Some(next) = rest.pop_front() {
+                            (
+                                true,
+                                Slices::Multi {
+                                    step: Step::Delta,
+                                    done,
+                                    current: Some(next),
+                                    rest: RestSlices::Delta(rest.into()),
+                                },
+                            )
+                        } else if done.len() == 1 {
+                            (
+                                false,
+                                Slices::Single {
+                                    step: Step::Done,
+                                    link: done.pop().unwrap().1,
+                                },
+                            )
+                        } else {
+                            (
+                                false,
+                                Slices::Multi {
+                                    step: Step::Done,
+                                    done,
+                                    current: None,
+                                    rest: RestSlices::None,
+                                },
+                            )
+                        }
+                    }
+                }
+            };
+            if !more && coverage == Coverage::Window && memo.filling == Some(window) {
                 memo.complete = Some(window);
                 memo.filling = None;
             }
             drop(memo);
-            let mut page = page;
             self.mark_self(&mut page.items);
-            let (more, step) = match (page.more, coverage) {
-                (false, _) => (false, Step::Done),
-                (true, Coverage::Window) => (true, Step::Window),
-                (true, _) => (true, Step::Delta),
-            };
             return Ok(CalendarPage {
                 objects: page.objects,
                 items: page.items,
                 removed: page.removed,
                 cursor: Position {
                     window,
-                    step,
                     series,
-                    link: page.link,
+                    slices,
                 }
                 .encode(),
                 more,
@@ -448,6 +991,11 @@ pub(crate) struct Memo {
     keys: HashMap<String, String>,
     /// The Graph id of each such key.
     ids: HashMap<String, String>,
+    /// Last known UTC span of each live instance read in a multi-slice calendar: used to ignore
+    /// `@removed` notifications from slices that never owned the event.
+    spans: HashMap<String, Span>,
+    /// Instance ids already seen live in the multi-slice `Delta` round in progress.
+    delta_live: HashSet<String>,
 }
 
 impl Memo {
@@ -497,6 +1045,13 @@ impl Memo {
         self.members.insert(id, (series, rid));
     }
 
+    fn remember_span(&mut self, id: &str, span: Span) {
+        if self.spans.len() >= MAX_MEMBERS && !self.spans.contains_key(id) {
+            self.forget();
+        }
+        self.spans.insert(id.to_owned(), span);
+    }
+
     fn not_converted(&mut self, series: String) {
         if self.unconverted.len() >= MAX_MEMBERS {
             self.forget();
@@ -518,6 +1073,8 @@ impl Memo {
         self.unconverted.clear();
         self.keys.clear();
         self.ids.clear();
+        self.spans.clear();
+        self.delta_live.clear();
         self.complete = None;
         self.filling = None;
     }
@@ -634,6 +1191,14 @@ struct Raw {
     more: bool,
 }
 
+impl Raw {
+    fn has_removed(&self) -> bool {
+        self.said
+            .iter()
+            .any(|(_, said)| matches!(said, Said::Removed))
+    }
+}
+
 /// What a page said last of one id.
 #[derive(Debug)]
 enum Said {
@@ -745,10 +1310,17 @@ fn assemble(raw: Raw, memo: &mut Memo, fetched: &[(String, Master)]) -> Read {
         let event = match said {
             Said::Removed => {
                 if let Some((series, rid)) = memo.members.remove(&id) {
-                    page.removed.push(ItemKey {
-                        uid: series,
-                        recurrence_id: Some(rid),
-                    });
+                    let graph_series = memo.id_of(&series).unwrap_or_else(|| series.clone());
+                    let series_gone = matches!(
+                        memo.masters.get(&graph_series),
+                        Some(Master::Gone | Master::Unknown)
+                    );
+                    if !series_gone {
+                        page.removed.push(ItemKey {
+                            uid: series,
+                            recurrence_id: Some(rid),
+                        });
+                    }
                 }
                 let key = memo.key_of(&id);
                 if key != id {
@@ -1065,9 +1637,11 @@ mod tests {
     fn a_cursor_keeps_its_window_and_step_and_refuses_a_link_off_graph() {
         let at = Position {
             window: window(),
-            step: Step::Window,
             series: true,
-            link: Url::parse(NEXT).unwrap(),
+            slices: Slices::Single {
+                step: Step::Window,
+                link: Url::parse(NEXT).unwrap(),
+            },
         };
         let cursor = at.encode();
         assert_eq!(Position::decode(&cursor), Some(at));
@@ -1087,6 +1661,73 @@ mod tests {
             Position::decode(&CalendarCursor(format!("{} x", cursor.0))),
             None
         );
+    }
+
+    #[test]
+    fn a_multi_slice_cursor_round_trips_and_rejects_foreign_or_gapped_slices() {
+        let whole = window();
+        let (left, right) = whole.split().unwrap();
+        let at = Position {
+            window: whole,
+            series: true,
+            slices: Slices::Multi {
+                step: Step::Done,
+                done: vec![
+                    (left, Url::parse(DELTA).unwrap()),
+                    (right, Url::parse(DELTA).unwrap()),
+                ],
+                current: None,
+                rest: RestSlices::None,
+            },
+        };
+        let cursor = at.encode();
+        assert!(cursor.0.starts_with("graph4 "), "{}", cursor.0);
+        assert_eq!(Position::decode(&cursor), Some(at));
+
+        let foreign = CalendarCursor(cursor.0.replace("graph.microsoft.com", "graph.example.com"));
+        assert_eq!(Position::decode(&foreign), None);
+
+        let gap = Position {
+            window: whole,
+            series: false,
+            slices: Slices::Multi {
+                step: Step::Done,
+                done: vec![
+                    (left, Url::parse(DELTA).unwrap()),
+                    (
+                        Span {
+                            start: Timestamp::from_second(right.start.as_second() + 60).unwrap(),
+                            end: right.end,
+                        },
+                        Url::parse(DELTA).unwrap(),
+                    ),
+                ],
+                current: None,
+                rest: RestSlices::None,
+            },
+        }
+        .encode();
+        assert_eq!(Position::decode(&gap), None);
+
+        let single = Position {
+            window: whole,
+            series: false,
+            slices: Slices::Multi {
+                step: Step::Done,
+                done: vec![(whole, Url::parse(DELTA).unwrap())],
+                current: None,
+                rest: RestSlices::None,
+            },
+        }
+        .encode();
+        assert_eq!(Position::decode(&single), None);
+
+        // A 1-hour span cannot split below MIN_SLICE_SECS.
+        let tiny = Span {
+            start: "2026-11-20T09:00:00Z".parse().unwrap(),
+            end: "2026-11-20T10:00:00Z".parse().unwrap(),
+        };
+        assert_eq!(tiny.split(), None);
     }
 
     #[test]

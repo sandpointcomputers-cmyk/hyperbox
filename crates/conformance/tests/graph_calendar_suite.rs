@@ -339,3 +339,104 @@ async fn changes_of_another_calendar_are_refused_without_a_read() {
     assert!(matches!(err, Error::Rejected(_)), "{err:?}");
     assert!(f.reads().is_empty());
 }
+
+/// Exchange Online refuses a wide `calendarView/delta` window past 1,000 expanded items with
+/// `500 ErrorExceededFindCountLimit`. The Graph source splits the window into narrower slices,
+/// finishes initial sync, keeps every event across delta edits, cross-slice moves, deletions,
+/// and restarts, and also recovers if a previously single-window cursor hits the limit later.
+#[tokio::test]
+async fn find_count_limit_splits_the_window_and_syncs_deltas_and_restarts() {
+    let f = GraphFixture::start().await;
+    let now = now_ms();
+    let window = calendar_window(now).unwrap();
+    // Spread 40 events evenly across the 37-month window so the whole window exceeds the limit
+    // of 15, while narrower slices fit under it.
+    let step = (window.end_ms - window.start_ms) / 42;
+    let mut expected = BTreeMap::new();
+    for n in 0..40 {
+        let uid = format!("e{n:02}");
+        let title = format!("Event {n:02}");
+        let start = window.start_ms + (n as i64 + 1) * step;
+        f.put(&uid, &title, start);
+        expected.insert(uid, title);
+    }
+    f.fake.state().find_count_limit = Some(15);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert_eq!(run.titles(), expected);
+    assert!(run.cursor().is_some());
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+
+    // Delta sync: edit early event, move late -> early, move early -> late, delete early event.
+    let early_time = window.start_ms + 2 * step;
+    let late_time = window.end_ms - 2 * step;
+    f.put("e01", "Event 01 (edited)", early_time);
+    expected.insert("e01".into(), "Event 01 (edited)".into());
+    f.put("e38", "Event 38 (moved early)", early_time + DAY_MS);
+    expected.insert("e38".into(), "Event 38 (moved early)".into());
+    f.put("e02", "Event 02 (moved late)", late_time);
+    expected.insert("e02".into(), "Event 02 (moved late)".into());
+    f.delete("e03");
+    expected.remove("e03");
+
+    run.refresh().await;
+    assert_eq!(run.titles(), expected);
+
+    // After a restart, a removal falls back cleanly to a snapshot without losing live events.
+    run.stop().await;
+    f.delete("e37");
+    expected.remove("e37");
+    f.put("e04", "Event 04 (after restart)", early_time + 2 * DAY_MS);
+    expected.insert("e04".into(), "Event 04 (after restart)".into());
+    run.open().await;
+    run.refreshed().await;
+    assert_eq!(run.titles(), expected);
+
+    // Interrupted multi-slice snapshot: cut mid-way between slices, restart, and verify completion.
+    f.expire_cursors();
+    f.delete("e05");
+    expected.remove("e05");
+    let cut = f.cut_after(2);
+    run.engine().sync_calendar(run.account);
+    tokio::time::timeout(Duration::from_secs(10), cut.notified())
+        .await
+        .expect("cut read did not arrive");
+    run.stop().await;
+    assert!(
+        run.titles().contains_key("e05"),
+        "cut snapshot publishes nothing"
+    );
+    run.open().await;
+    run.refreshed().await;
+    assert_eq!(run.titles(), expected);
+    run.stop().await;
+}
+
+/// A calendar that originally synced with a single-window `graph3` cursor later grows past
+/// `ErrorExceededFindCountLimit`: the next delta recovers automatically by splitting.
+#[tokio::test]
+async fn single_window_cursor_splits_when_calendar_grows_past_find_count_limit() {
+    let f = GraphFixture::start().await;
+    let now = now_ms();
+    let window = calendar_window(now).unwrap();
+    let step = (window.end_ms - window.start_ms) / 30;
+    f.put("seed", "Seed", window.start_ms + step);
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert!(run.cursor().unwrap().0.starts_with("graph3 "));
+
+    let mut expected = BTreeMap::from([("seed".into(), "Seed".into())]);
+    for n in 0..24 {
+        let uid = format!("g{n:02}");
+        let title = format!("Grew {n:02}");
+        f.put(&uid, &title, window.start_ms + (n as i64 + 2) * step);
+        expected.insert(uid, title);
+    }
+    f.fake.state().find_count_limit = Some(10);
+
+    run.refresh().await;
+    assert_eq!(run.titles(), expected);
+    assert!(run.cursor().unwrap().0.starts_with("graph4 "));
+    run.stop().await;
+}

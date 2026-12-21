@@ -151,6 +151,12 @@ impl DateTimeTimeZone {
     }
 }
 
+/// The narrowest time slice a `calendarView/delta` window splits into when Exchange Online
+/// answers `ErrorExceededFindCountLimit` (1 hour).
+pub(crate) const MIN_SLICE_SECS: i64 = 3_600;
+/// Most slices one cursor may carry, so a stored cursor cannot ask for unbounded work.
+pub(crate) const MAX_SLICES: usize = 1024;
+
 /// A UTC time range: an event's, or the sync window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
@@ -162,6 +168,25 @@ impl Span {
     /// The two ranges share time. An event of no length at the start of the range counts.
     pub fn overlaps(&self, other: &Span) -> bool {
         self.start < other.end && (other.start < self.end || other.start == self.start)
+    }
+
+    /// Splits this range into two adjacent non-empty halves of at least [`MIN_SLICE_SECS`] each.
+    pub(crate) fn split(self) -> Option<(Span, Span)> {
+        let secs = self.end.as_second().checked_sub(self.start.as_second())?;
+        if secs < MIN_SLICE_SECS * 2 {
+            return None;
+        }
+        let mid = Timestamp::from_second(self.start.as_second() + secs / 2).ok()?;
+        (self.start < mid && mid < self.end).then_some((
+            Span {
+                start: self.start,
+                end: mid,
+            },
+            Span {
+                start: mid,
+                end: self.end,
+            },
+        ))
     }
 }
 

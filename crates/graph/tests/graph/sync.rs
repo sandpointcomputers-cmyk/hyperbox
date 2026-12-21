@@ -620,3 +620,97 @@ fn page_bytes(fake: &FakeGraph, events: usize) -> usize {
         .len();
     one * events + 200
 }
+
+/// Exchange Online refuses a wide `calendarView/delta` window past 1,000 expanded items with
+/// `500 ErrorExceededFindCountLimit`. The run splits the window until each slice fits, commits
+/// the cursor only on the last page, and handles later delta edits, cross-slice moves, and
+/// deletions without losing events.
+#[tokio::test]
+async fn a_window_over_the_find_count_limit_splits_and_syncs_every_event() {
+    let fake = FakeGraph::start().await;
+    fake.state().find_count_limit = Some(25);
+    // 60 events spread across 2026, 2027, and 2028 (all inside the 2025-11-18..2028-11-18 window).
+    for (year_idx, year) in [2026, 2027, 2028].into_iter().enumerate() {
+        for n in 0..20 {
+            let month = 1 + (n % 10);
+            let day = 1 + (n % 25);
+            fake.put(
+                MAIN,
+                single(
+                    &format!("y{year_idx}-{n:02}"),
+                    &format!("Event {year}-{n}"),
+                    &format!("{year}-{month:02}-{day:02}T09:00:00"),
+                    &format!("{year}-{month:02}-{day:02}T10:00:00"),
+                ),
+            );
+        }
+    }
+    let graph = client(&fake);
+    let mut store = Store::default();
+
+    let coverage = sync(&graph, &mut store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Window);
+    assert_eq!(store.events.len(), 60);
+    assert!(store.cursor.is_some());
+
+    // Edit in early slice, move early -> late, move late -> early, delete in early slice.
+    fake.edit("y0-00", |e| {
+        e.insert("subject".into(), "Edited early".into());
+    });
+    fake.edit("y0-01", |e| {
+        e.insert(
+            "start".into(),
+            serde_json::json!({ "dateTime": "2028-06-15T09:00:00.0000000", "timeZone": "UTC" }),
+        );
+        e.insert(
+            "end".into(),
+            serde_json::json!({ "dateTime": "2028-06-15T10:00:00.0000000", "timeZone": "UTC" }),
+        );
+    });
+    fake.edit("y2-00", |e| {
+        e.insert(
+            "start".into(),
+            serde_json::json!({ "dateTime": "2026-02-10T09:00:00.0000000", "timeZone": "UTC" }),
+        );
+        e.insert(
+            "end".into(),
+            serde_json::json!({ "dateTime": "2026-02-10T10:00:00.0000000", "timeZone": "UTC" }),
+        );
+    });
+    fake.delete("y0-02");
+
+    let coverage = sync(&graph, &mut store, window()).await.unwrap();
+    assert_eq!(coverage, Coverage::Delta);
+    assert_eq!(store.events.len(), 59);
+    assert_eq!(store.subject("y0-00"), "Edited early");
+    assert!(store.events.contains_key("y0-01"), "early -> late kept");
+    assert!(store.events.contains_key("y2-00"), "late -> early kept");
+    assert!(!store.events.contains_key("y0-02"), "deleted event gone");
+}
+
+/// A narrow slice that still exceeds the find count limit returns `Server` instead of looping.
+#[tokio::test]
+async fn a_window_over_the_find_count_limit_at_the_smallest_slice_fails() {
+    let fake = FakeGraph::start().await;
+    fake.state().find_count_limit = Some(1);
+    for id in ["e1", "e2"] {
+        fake.put(
+            MAIN,
+            single(id, id, "2026-11-20T09:10:00", "2026-11-20T09:30:00"),
+        );
+    }
+    let tiny = Span {
+        start: "2026-11-20T09:00:00Z".parse().unwrap(),
+        end: "2026-11-20T10:00:00Z".parse().unwrap(),
+    };
+    let graph = client(&fake);
+    let err = sync(&graph, &mut Store::default(), tiny).await.unwrap_err();
+    assert!(matches!(err, Error::Server { .. }), "{err:?}");
+    assert!(err.to_string().contains("ErrorExceededFindCountLimit"));
+    let deltas = fake
+        .take_seen()
+        .iter()
+        .filter(|s| s.path.ends_with("/delta"))
+        .count();
+    assert_eq!(deltas, 1);
+}

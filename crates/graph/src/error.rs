@@ -85,6 +85,13 @@ pub(crate) fn is_duplicate_transaction(status: StatusCode, body: &[u8]) -> bool 
         && code(body).is_some_and(|c| c.eq_ignore_ascii_case("ErrorDuplicateTransactionId"))
 }
 
+/// Exchange Online refused a `calendarView` query because expanding its recurring events passed
+/// the server's item limit (1,000 items): a narrower time window fits under it.
+pub(crate) fn is_find_count_limit(status: StatusCode, body: &[u8]) -> bool {
+    status.is_server_error()
+        && code(body).is_some_and(|c| c.eq_ignore_ascii_case("ErrorExceededFindCountLimit"))
+}
+
 /// The error for an answer that is not a success.
 pub(crate) fn from_status(
     status: StatusCode,
@@ -398,6 +405,27 @@ mod tests {
             &body("ErrorItemNotFound")
         ));
         assert!(!is_conflict(StatusCode::CONFLICT, b""));
+    }
+
+    #[test]
+    fn find_count_limit_matches_only_a_server_error_with_its_code() {
+        assert!(is_find_count_limit(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &body("ErrorExceededFindCountLimit")
+        ));
+        assert!(is_find_count_limit(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &body("errorexceededfindcountlimit")
+        ));
+        assert!(!is_find_count_limit(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &body("ErrorInternalServerError")
+        ));
+        assert!(!is_find_count_limit(
+            StatusCode::BAD_REQUEST,
+            &body("ErrorExceededFindCountLimit")
+        ));
+        assert!(!is_find_count_limit(StatusCode::INTERNAL_SERVER_ERROR, b""));
     }
 
     #[test]

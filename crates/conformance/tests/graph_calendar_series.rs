@@ -807,3 +807,58 @@ async fn a_series_converted_after_the_snapshot_loses_a_cancelled_occurrence() {
     same(&week(&run), &graphs_instances(&f));
     run.stop().await;
 }
+
+/// A daily recurring series over the 3-year window expands past Exchange Online's 1,000-item
+/// FindCount limit. Splitting the window syncs the series cleanly, fetches its master once across
+/// all slices, and keeps parity across delta occurrence cancellations and exceptions.
+#[tokio::test]
+async fn daily_series_over_find_count_limit_splits_and_keeps_parity() {
+    let f = GraphFixture::start().await;
+    let from = today().checked_sub(330.days()).unwrap();
+    let daily = timed(
+        "daily",
+        "Daily check-in",
+        "W. Europe Standard Time",
+        from,
+        Time::new(9, 0, 0, 0).unwrap(),
+        15,
+        json!({ "type": "daily", "interval": 1 }),
+        json!({ "type": "noEnd" }),
+    );
+    f.fake.put_series(MAIN, daily, horizon());
+    f.fake.state().find_count_limit = Some(400);
+
+    let mut run = Run::start(&f).await;
+    run.refreshed().await;
+    assert_eq!(stored(&run, "master"), 1);
+    assert_eq!(f.fake.item_reads(), 1, "one master GET across all slices");
+    let expected = graphs_instances(&f);
+    assert!(
+        expected.len() > 900,
+        "daily series spans >900 occurrences: {}",
+        expected.len()
+    );
+    same(&week(&run), &expected);
+
+    let mut ids: Vec<String> = f
+        .fake
+        .state()
+        .events
+        .keys()
+        .filter(|id| id.starts_with("daily-"))
+        .cloned()
+        .collect();
+    ids.sort();
+    let day = |id: &str| {
+        let d = &id[id.len() - 8..];
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    };
+    // Cancel an early occurrence and edit a late occurrence in one delta refresh.
+    f.fake.cancel_occurrence("daily", &day(&ids[20]));
+    f.fake.make_exception(&ids[ids.len() - 60], |e| {
+        e.insert("subject".into(), "Daily check-in (special)".into());
+    });
+    run.refresh().await;
+    same(&week(&run), &graphs_instances(&f));
+    run.stop().await;
+}

@@ -25,16 +25,17 @@
 //! - A link that leaves Graph's root is never followed (Evolution's M365 backend checks the
 //!   same: the token would go with it).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use jiff::Timestamp;
 use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Graph;
 use crate::api::{self, PAGE_SIZE, Request};
 use crate::error::{self, Asked, Result};
-use crate::event::{Event, Span};
+use crate::event::{Event, MAX_SLICES, Span};
 use hyperbox_core::contract;
 
 /// Pages of one run before Graph is called broken.
@@ -47,35 +48,94 @@ isOnlineMeeting,onlineMeetingProvider,onlineMeeting,recurrence,originalStartTime
 originalEndTimeZone,seriesMasterId,originalStart,cancelledOccurrences,transactionId";
 const MASTER_EXPAND: &str = "exceptionOccurrences($select=id)";
 const CURSOR_TAG: &str = "graph1";
+const MULTI_CURSOR_TAG: &str = "graph2";
 
-/// Where the next run starts: the window and Graph's delta link. Opaque to the caller, who
+/// Where the next run starts: the window and Graph's delta link(s). Opaque to the caller, who
 /// saves it with the last page only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor(pub String);
 
+#[derive(Serialize, Deserialize)]
+struct StoredCursor {
+    window: (String, String),
+    slices: Vec<(String, String, String)>,
+}
+
 impl Cursor {
-    fn new(window: &Span, link: &Url) -> Self {
-        Self(format!(
-            "{CURSOR_TAG} {} {} {link}",
-            window.start, window.end
-        ))
+    fn from_slices(window: &Span, slices: &[(Span, Url)]) -> Self {
+        if slices.len() == 1 && slices[0].0 == *window {
+            return Self(format!(
+                "{CURSOR_TAG} {} {} {}",
+                window.start, window.end, slices[0].1
+            ));
+        }
+        let stored = StoredCursor {
+            window: (window.start.to_string(), window.end.to_string()),
+            slices: slices
+                .iter()
+                .map(|(span, link)| {
+                    (
+                        span.start.to_string(),
+                        span.end.to_string(),
+                        link.to_string(),
+                    )
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string(&stored).expect("multi cursor serializes");
+        Self(format!("{MULTI_CURSOR_TAG} {json}"))
     }
 
-    /// The window and the link. `None` for a cursor this crate did not make, or whose link
-    /// left Graph's root (a stored value is not trusted with the token).
-    fn read(&self) -> Option<(Span, Url)> {
+    /// The window and the delta link(s). `None` for a cursor this crate did not make, or whose
+    /// link left Graph's root (a stored value is not trusted with the token).
+    fn read(&self) -> Option<(Span, Vec<(Span, Url)>)> {
+        if let Some(json) = self.0.strip_prefix(&format!("{MULTI_CURSOR_TAG} ")) {
+            let stored: StoredCursor = serde_json::from_str(json).ok()?;
+            let start: Timestamp = stored.window.0.parse().ok()?;
+            let end: Timestamp = stored.window.1.parse().ok()?;
+            if start >= end || stored.slices.len() < 2 || stored.slices.len() > MAX_SLICES {
+                return None;
+            }
+            let window = Span { start, end };
+            let slices: Vec<(Span, Url)> = stored
+                .slices
+                .iter()
+                .map(|(s, e, l)| {
+                    let s: Timestamp = s.parse().ok()?;
+                    let e: Timestamp = e.parse().ok()?;
+                    (s < e).then_some(())?;
+                    Some((Span { start: s, end: e }, api::delta_link(l)?))
+                })
+                .collect::<Option<_>>()?;
+            if slices[0].0.start != window.start
+                || slices[slices.len() - 1].0.end != window.end
+                || !slices.windows(2).all(|p| p[0].0.end == p[1].0.start)
+            {
+                return None;
+            }
+            return Some((window, slices));
+        }
         let mut parts = self.0.split(' ');
         if parts.next()? != CURSOR_TAG {
             return None;
         }
         let start: Timestamp = parts.next()?.parse().ok()?;
         let end: Timestamp = parts.next()?.parse().ok()?;
+        if start >= end {
+            return None;
+        }
         let link = api::delta_link(parts.next()?)?;
+        let window = Span { start, end };
         parts
             .next()
             .is_none()
-            .then_some((Span { start, end }, link))
+            .then_some((window, vec![(window, link)]))
     }
+}
+
+fn has_skip_token(url: &Url) -> bool {
+    url.query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("$skiptoken"))
 }
 
 /// What a run covers.
@@ -119,13 +179,21 @@ pub struct Run<'a> {
     coverage: Coverage,
     known: &'a HashMap<String, Known>,
     /// `None` after the last page and after an error.
-    next: Option<Url>,
+    next: Option<(Span, Url)>,
+    /// Remaining slices of a split `Window` run.
+    pending_windows: VecDeque<Span>,
+    /// Remaining slices of a split `Delta` run.
+    pending_deltas: VecDeque<(Span, Url)>,
+    /// Completed `(slice, deltaLink)` pairs in this run.
+    done_deltas: Vec<(Span, Url)>,
     links: HashSet<String>,
     pages: usize,
     /// Events per page; halved after a page over the limit.
     page_size: u32,
-    /// Instances this run gave as live (inside the window), with their series.
+    /// Instances this run gave as live across all slices so far.
     live: HashMap<String, Option<String>>,
+    /// Instances this run gave as live inside the current slice only.
+    slice_live: HashMap<String, Option<String>>,
     /// Series whose master this run asked for.
     masters: HashSet<String>,
 }
@@ -154,17 +222,17 @@ impl Graph {
         if window.start >= window.end {
             return Err(contract::Error::Invalid("the sync window is empty".into()));
         }
-        let (coverage, next) = match cursor.and_then(Cursor::read) {
-            Some((was, link)) if was == window => (Coverage::Delta, link),
-            _ => {
-                let mut url = self
-                    .api
-                    .url(&["me", "calendars", calendar, "calendarView", "delta"]);
-                url.query_pairs_mut()
-                    .append_pair("startDateTime", &window.start.to_string())
-                    .append_pair("endDateTime", &window.end.to_string());
-                (Coverage::Window, url)
+        let (coverage, next, pending_deltas) = match cursor.and_then(Cursor::read) {
+            Some((was, slices)) if was == window => {
+                let mut queue: VecDeque<(Span, Url)> = slices.into();
+                let first = queue.pop_front().expect("cursor has at least one slice");
+                (Coverage::Delta, first, queue)
             }
+            _ => (
+                Coverage::Window,
+                (window, self.calendar_delta_url(calendar, window)),
+                VecDeque::new(),
+            ),
         };
         Ok(Run {
             graph: self,
@@ -173,12 +241,26 @@ impl Graph {
             coverage,
             known,
             next: Some(next),
+            pending_windows: VecDeque::new(),
+            pending_deltas,
+            done_deltas: Vec::new(),
             links: HashSet::new(),
             pages: 0,
             page_size: PAGE_SIZE,
             live: HashMap::new(),
+            slice_live: HashMap::new(),
             masters: HashSet::new(),
         })
+    }
+
+    fn calendar_delta_url(&self, calendar: &str, span: Span) -> Url {
+        let mut url = self
+            .api
+            .url(&["me", "calendars", calendar, "calendarView", "delta"]);
+        url.query_pairs_mut()
+            .append_pair("startDateTime", &span.start.to_string())
+            .append_pair("endDateTime", &span.end.to_string());
+        url
     }
 
     /// One event of `calendar` by id, with a master's recurrence, cancelled occurrences and
@@ -231,19 +313,44 @@ impl Run<'_> {
 
     /// The next page; `None` after the last one.
     pub async fn next(&mut self) -> Result<Option<Page>> {
-        let Some(url) = self.next.take() else {
+        let Some((slice, url)) = self.next.take() else {
             return Ok(None);
         };
         // An error leaves `next` empty: the run ends without a cursor.
-        self.page(url).await.map(Some)
+        self.page(slice, url).await.map(Some)
     }
 
-    async fn page(&mut self, url: Url) -> Result<Page> {
-        self.pages += 1;
-        if self.pages > MAX_PAGES {
-            return Err(error::link_loop());
-        }
-        let body = self.graph.api.delta_body(&url, &mut self.page_size).await?;
+    async fn page(&mut self, mut slice: Span, mut url: Url) -> Result<Page> {
+        let body = loop {
+            self.pages += 1;
+            if self.pages > MAX_PAGES {
+                return Err(error::link_loop());
+            }
+            match self.graph.api.delta_page(&url, &mut self.page_size).await? {
+                Ok(body) => break body,
+                Err(answer) if error::is_find_count_limit(answer.status, &answer.body) => {
+                    if self.coverage == Coverage::Window
+                        && !has_skip_token(&url)
+                        && self.done_deltas.len() + 2 + self.pending_windows.len() <= MAX_SLICES
+                        && let Some((left, right)) = slice.split()
+                    {
+                        self.pending_windows.push_front(right);
+                        slice = left;
+                        url = self.graph.calendar_delta_url(&self.calendar, left);
+                        continue;
+                    }
+                    if self.coverage == Coverage::Delta {
+                        return Err(contract::Error::CursorExpired(
+                            "the calendar view passed Microsoft's item limit: sync again from the \
+                             start"
+                                .into(),
+                        ));
+                    }
+                    return Err(self.graph.api.failure(&answer, Asked::Delta).await);
+                }
+                Err(answer) => return Err(self.graph.api.failure(&answer, Asked::Delta).await),
+            }
+        };
         let next = body.get("@odata.nextLink").and_then(Value::as_str);
         let delta = body.get("@odata.deltaLink").and_then(Value::as_str);
         let (next, cursor) = match (next, delta) {
@@ -252,11 +359,26 @@ impl Run<'_> {
                 if !self.links.insert(url.to_string()) {
                     return Err(error::link_loop());
                 }
-                (Some(url), None)
+                (Some((slice, url)), None)
             }
             (None, Some(delta)) => {
                 let url = api::delta_link(delta).ok_or_else(error::foreign_link)?;
-                (None, Some(Cursor::new(&self.window, &url)))
+                self.done_deltas.push((slice, url));
+                let next_slice = match self.coverage {
+                    Coverage::Window => self
+                        .pending_windows
+                        .pop_front()
+                        .map(|span| (span, self.graph.calendar_delta_url(&self.calendar, span))),
+                    Coverage::Delta => self.pending_deltas.pop_front(),
+                };
+                if let Some(next_slice) = next_slice {
+                    (Some(next_slice), None)
+                } else {
+                    (
+                        None,
+                        Some(Cursor::from_slices(&self.window, &self.done_deltas)),
+                    )
+                }
             }
             _ => return Err(error::unreadable()),
         };
@@ -284,16 +406,24 @@ impl Run<'_> {
             match what {
                 Said::Live(event) => {
                     touched.extend(event.series_master_id.clone());
-                    self.live.insert(id, event.series_master_id.clone());
+                    self.live.insert(id.clone(), event.series_master_id.clone());
+                    self.slice_live.insert(id, event.series_master_id.clone());
                     page.events.push(*event);
                 }
                 Said::Removed => {
+                    // An event already seen live in an earlier slice of this run is not removed
+                    // just because a later slice reports it as outside its narrower range.
+                    if self.live.contains_key(&id) && !self.slice_live.contains_key(&id) {
+                        continue;
+                    }
                     let known = self.known.get(&id);
-                    let ours = self.live.remove(&id);
+                    let ours = self.slice_live.remove(&id);
+                    if ours.is_some() {
+                        self.live.remove(&id);
+                    }
                     touched.extend(ours.clone().flatten());
                     touched.extend(known.and_then(|k| k.series.clone()));
-                    let inside =
-                        ours.is_some() || known.is_some_and(|k| k.span.overlaps(&self.window));
+                    let inside = ours.is_some() || known.is_some_and(|k| k.span.overlaps(&slice));
                     if inside {
                         page.removed.push(id);
                     }
@@ -309,6 +439,12 @@ impl Run<'_> {
                 Master::Gone => page.removed.push(series),
                 Master::Hidden => {}
             }
+        }
+        if next
+            .as_ref()
+            .is_none_or(|(next_slice, _)| *next_slice != slice)
+        {
+            self.slice_live.clear();
         }
         self.next = next;
         Ok(page)
@@ -331,11 +467,21 @@ mod tests {
         let link =
             Url::parse("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=x")
                 .unwrap();
-        let cursor = Cursor::new(&window(), &link);
-        assert_eq!(cursor.read(), Some((window(), link)));
+        let whole = window();
+        let cursor = Cursor::from_slices(&whole, &[(whole, link.clone())]);
+        assert_eq!(cursor.read(), Some((whole, vec![(whole, link.clone())])));
         let moved = Cursor(cursor.0.replace("graph.microsoft.com", "graph.example.com"));
         assert_eq!(moved.read(), None);
         assert_eq!(Cursor("graph1 nonsense".into()).read(), None);
         assert_eq!(Cursor(format!("{} extra", cursor.0)).read(), None);
+
+        let (left, right) = whole.split().unwrap();
+        let multi = Cursor::from_slices(&whole, &[(left, link.clone()), (right, link.clone())]);
+        assert_eq!(
+            multi.read(),
+            Some((whole, vec![(left, link.clone()), (right, link)]))
+        );
+        let foreign = Cursor(multi.0.replace("graph.microsoft.com", "graph.example.com"));
+        assert_eq!(foreign.read(), None);
     }
 }

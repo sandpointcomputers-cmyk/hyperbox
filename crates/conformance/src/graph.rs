@@ -203,6 +203,9 @@ pub struct GraphState {
     pub cut: Option<(usize, Arc<Notify>)>,
     /// Page links go to `graph.microsoft.com.example.com`: a client must not follow them.
     pub foreign_links: bool,
+    /// When a `calendarView/delta` round expands to more than this many entries, the fake answers
+    /// `500 ErrorExceededFindCountLimit`, as Exchange Online does past 1,000 items.
+    pub find_count_limit: Option<usize>,
     /// The calendars `/me/calendars` flags `isDefaultCalendar`; `None`: the default one. A
     /// shared calendar can carry the flag too, or the flag can be missing.
     pub default_flags: Option<Vec<String>>,
@@ -939,13 +942,27 @@ fn delta(
         if link.calendar != calendar {
             return error(400, "ErrorInvalidUrlQuery");
         }
-        changes(state, link)
+        let round = changes(state, link);
+        if state
+            .find_count_limit
+            .is_some_and(|limit| round.entries.len() > limit)
+        {
+            return error(500, "ErrorExceededFindCountLimit");
+        }
+        round
     } else {
         let (Some(start), Some(end)) = (query.get("startDateTime"), query.get("endDateTime"))
         else {
             return error(400, "ErrorInvalidParameter");
         };
-        first(state, calendar, (short(start), short(end)))
+        let round = first(state, calendar, (short(start), short(end)));
+        if state
+            .find_count_limit
+            .is_some_and(|limit| round.entries.len() > limit)
+        {
+            return error(500, "ErrorExceededFindCountLimit");
+        }
+        round
     };
     let (page, rest) = round.entries.split_at(round.entries.len().min(size));
     let mut answer = json!({ "value": page });
