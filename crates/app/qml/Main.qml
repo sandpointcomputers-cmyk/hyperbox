@@ -717,19 +717,20 @@ Window {
     // Shows the window in front, from the tray.
     function bringToFront() {
         openWindow()
-        show()
+        if (!visible) show()
         raise()
         requestActivate()
     }
 
     property bool opened: false
-    // A notification, the tray or a launch (instance.cpp) shows a hidden window in the normal
-    // state (owner, 2026-12-02). A hidden window keeps its maximized state, and a tiling desktop
-    // (Hyprland) fills the screen when a window asks to open maximized.
+    // A notification, the tray or a launch (instance.cpp) brings back a hidden or minimized
+    // window in its saved state (maximized when `placement.maximized` is true, normal otherwise)
+    // on every platform.
     function openWindow() {
-        if (opened && visible) return
+        if (opened && visible && visibility !== Window.Minimized) return
         if (!opened) placeWindow()
-        showNormal()
+        if (placement.maximized) showMaximized()
+        else showNormal()
         opened = true
     }
     function placeWindow() {
@@ -775,6 +776,7 @@ Window {
     // the desktop says that Hyperbox still runs.
     function keepInBackground() {
         if (!shell.item) return window.close()
+        savePlacement()
         if (!shell.item.compose.flushDrafts()) return
         hide()
         if (!notificationPrefs.explainedBackground) {

@@ -90,17 +90,46 @@ Item {
             { what: "the window restores maximized", until: () => test.ready(),
               then: () => {
                   check(test.window.visibility === Window.Maximized, "restore a maximized window")
-                  test.window.hide()
+                  test.window.keepInBackground()
               } },
-            // A notification click on a window in the tray, as instance.cpp does it.
-            { what: "a hidden window comes back", until: () => !test.window.visible,
+            // Reopening from the background (shortcut/taskbar/notification, as instance.cpp does).
+            { what: "a hidden maximized window comes back", until: () => !test.window.visible,
               then: () => {
                   test.window.openWindow()
                   test.window.visible = true
               } },
-            { what: "the window opens in the normal state", until: () => test.window.visible,
+            { what: "the reopened window stays maximized", until: () => test.window.visible && test.window.visibility === Window.Maximized,
+              then: () => {} },
+            // Wait past savePlacementLater (150 ms) and close so placement is persisted and verified.
+            { what: "the maximized state survives a restart after reopening",
+              until: () => driver.waited >= 250,
+              then: () => {
+                  check(test.window.visibility === Window.Maximized,
+                        "reopen a hidden maximized window maximized, got " + test.window.visibility)
+                  test.closeWindow()
+              } },
+            { what: "the old window is gone, a new one opens", until: () => test.closed === null, then: () => test.openWindow() },
+            { what: "the window still restores maximized after reopen-and-restart", until: () => test.ready(),
+              then: () => {
+                  check(test.window.visibility === Window.Maximized,
+                        "keep maximized saved after reopening from background, got " + test.window.visibility)
+                  // Reopening from the tray (`bringToFront`) also preserves maximized.
+                  test.window.keepInBackground()
+              } },
+            { what: "the tray reopens a hidden maximized window", until: () => !test.window.visible,
+              then: () => test.window.bringToFront() },
+            { what: "the tray-reopened window stays maximized", until: () => test.window.visible && test.window.visibility === Window.Maximized,
+              then: () => test.window.showNormal() },
+            { what: "a normal window goes to the background", until: () => test.window.visibility === Window.Windowed,
+              then: () => test.window.keepInBackground() },
+            { what: "a hidden normal window comes back", until: () => !test.window.visible,
+              then: () => {
+                  test.window.openWindow()
+                  test.window.visible = true
+              } },
+            { what: "the hidden normal window opens in the normal state", until: () => test.window.visible,
               then: () => check(test.window.visibility === Window.Windowed,
-                                "open a hidden maximized window in the normal state, got " + test.window.visibility) },
+                                "reopen a hidden normal window in the normal state, got " + test.window.visibility) },
         ]
     }
 }
